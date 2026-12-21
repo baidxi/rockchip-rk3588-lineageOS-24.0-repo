@@ -1,0 +1,85 @@
+From: LineageOS Rockchip port
+Subject: [PATCH] drm/rockchip: vop2: check rotations and linear buffers on AFBC windows
+
+A VOP2 cluster window can rotate (and mirror) its input only through the
+AFBC decoder: the rotation registers of the window are part of the AFBC
+decoder block.  The vendor kernel rejects 90/270 degree rotation (and
+mirroring) of a linear buffer on a cluster window with -EINVAL, and
+rejects linear YUV input there as well.  Do the same, and check the
+rotation value against the window's supported rotations (the DRM core
+only checks that one rotation bit is set in the bitmask).
+
+Also list DRM_FORMAT_MOD_LINEAR in the cluster windows' modifier list: the
+driver has always accepted linear buffers there (rockchip_vop2_mod_supported()
+returns true for it), and the user space planner has to know from the
+IN_FORMATS blob which planes take the linear client target and which ones
+the AFBC buffers.  AFBC is the only way to scan out rotated layers (see
+the 90/270 rotation check above).
+---
+--- a/drivers/gpu/drm/rockchip/rockchip_drm_vop2.c
++++ b/drivers/gpu/drm/rockchip/rockchip_drm_vop2.c
+@@ -1001,6 +1001,7 @@
+ 	struct drm_crtc_state *cstate;
+ 	struct vop2_video_port *vp;
+ 	struct vop2 *vop2;
++	struct vop2_win *win = to_vop2_win(plane);
+ 	const struct vop2_data *vop2_data;
+ 	struct drm_rect *dest = &pstate->dst;
+ 	struct drm_rect *src = &pstate->src;
+@@ -1033,6 +1034,41 @@
+ 	if (format < 0)
+ 		return format;
+ 
++	/* The rotation property is a bitmask and the DRM core only checks that
++	 * a single rotation bit is set, so the window's supported rotations
++	 * have to be checked here.
++	 */
++	if (pstate->rotation & ~(win->data->supported_rotations |
++				 DRM_MODE_ROTATE_0)) {
++		drm_dbg_kms(vop2->drm, "vp%d %s: unsupported rotation 0x%x\n",
++			    vp->id, win->data->name, pstate->rotation);
++		return -EINVAL;
++	}
++
++	/* A cluster window rotates (and mirrors) its input only through the
++	 * AFBC decoder: a linear buffer has no rotation hardware path.  The
++	 * vendor kernel rejects it the same way.
++	 */
++	if (vop2_cluster_window(win) && !rockchip_afbc(plane, fb->modifier) &&
++	    (pstate->rotation & (DRM_MODE_ROTATE_90 | DRM_MODE_ROTATE_270 |
++				 DRM_MODE_REFLECT_X | DRM_MODE_REFLECT_Y))) {
++		drm_dbg_kms(vop2->drm,
++			    "vp%d %s: linear buffer cannot rotate/mirror (0x%x)\n",
++			    vp->id, win->data->name, pstate->rotation);
++		return -EINVAL;
++	}
++
++	/* Linear YUV input on a cluster window is only available with the
++	 * non-linear (AFBC) group of formats as well.
++	 */
++	if (vop2_cluster_window(win) && !rockchip_afbc(plane, fb->modifier) &&
++	    fb->format->is_yuv) {
++		drm_dbg_kms(vop2->drm,
++			    "vp%d %s: unsupported linear YUV format %p4cc\n",
++			    vp->id, win->data->name, &fb->format->format);
++		return -EINVAL;
++	}
++
+ 	if (drm_rect_width(src) >> 16 < 4 || drm_rect_height(src) >> 16 < 4 ||
+ 	    drm_rect_width(dest) < 4 || drm_rect_height(dest) < 4) {
+ 		drm_err(vop2->drm, "Invalid size: %dx%d->%dx%d, min size is 4x4\n",
+--- a/drivers/gpu/drm/rockchip/rockchip_vop2_reg.c
++++ b/drivers/gpu/drm/rockchip/rockchip_vop2_reg.c
+@@ -201,6 +201,12 @@
+ };
+ 
+ static const uint64_t format_modifiers_afbc[] = {
++	/* Linear scanout works on cluster windows as well
++	 * (rockchip_vop2_mod_supported() accepts it): list it so that the
++	 * IN_FORMATS blob describes what the driver really takes.  A linear
++	 * buffer is scanned out without rotation; the client target uses it.
++	 */
++	DRM_FORMAT_MOD_LINEAR,
+ 	DRM_FORMAT_MOD_ARM_AFBC(AFBC_FORMAT_MOD_BLOCK_SIZE_16x16),
+ 
+ 	DRM_FORMAT_MOD_ARM_AFBC(AFBC_FORMAT_MOD_BLOCK_SIZE_16x16 |

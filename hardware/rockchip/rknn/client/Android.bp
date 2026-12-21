@@ -1,0 +1,43 @@
+//
+// Copyright (C) 2026 The LineageOS Project
+//
+// SPDX-License-Identifier: Apache-2.0
+//
+
+package {
+    default_applicable_licenses: ["hardware_rockchip_rknn_license"],
+}
+
+// Client-side rknn_api implementation for applications: a drop-in
+// librknnrt.so on the system partition (module librknnrt_shim, installed as
+// /system/lib64/librknnrt.so) that forwards every rknn_* call to the RKNN
+// AIDL HAL (hardware/rockchip/rknn, service rockchip.rknn.IRknn/default).
+//
+// The library only uses public NDK libraries (libbinder_ndk, liblog, libc++
+// and libc) so it can be loaded by applications through
+// public.libraries.txt; it never opens the NPU device itself.  The vendor
+// librknnrt.so (vendor/rockchip/rknnrt) remains the runtime linked by the HAL.
+cc_library_shared {
+    name: "librknnrt_shim",
+    stem: "librknnrt",
+
+    srcs: ["rknn_api_shim.cpp"],
+    cflags: [
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-Wno-unused-parameter",
+    ],
+    // The shared rknn_api.h of the independent runtime.
+    header_libs: ["librknn_api_headers"],
+
+    shared_libs: [
+        "libbinder_ndk",
+        "liblog",
+    ],
+    static_libs: [
+        "rockchip.rknn-V1-ndk",
+    ],
+
+    version_script: "rknn_api.map",
+}

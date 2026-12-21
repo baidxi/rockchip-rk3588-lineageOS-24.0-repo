@@ -1,0 +1,23 @@
+service vendor.camera-provider-rockchip /vendor/bin/hw/android.hardware.camera.provider-service.rockchip
+    class hal
+    user cameraserver
+    # The two rk-vicap nodes are root:media; the flash LED sysfs attributes are
+    # given to cameraserver in the on early-boot block below.
+    group cameraserver camera media graphics
+    capabilities SYS_NICE
+    ioprio rt 4
+    task_profiles CameraServiceCapacity MaxPerformance
+    interface aidl android.hardware.camera.provider.ICameraProvider/internal/0
+    # Bring-up: send the service's stdout/stderr to the kernel log so that
+    # libbase LOG(FATAL) and linker errors show up on the serial console.
+    stdio_to_kmsg
+
+on post-fs-data
+    # The live IQ files of the tuning tools (vendor.camera.iq.live_dir).
+    mkdir /data/vendor/camera 0770 cameraserver cameraserver
+
+on early-boot
+    # Back camera flash LED (GPIO3_C1, gpio-leds "camera-flash"): the torch and
+    # capture flash are driven through the brightness attribute.
+    chown cameraserver cameraserver /sys/class/leds/camera-flash/brightness
+    chmod 0660 /sys/class/leds/camera-flash/brightness

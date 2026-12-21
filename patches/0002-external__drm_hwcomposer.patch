@@ -1,0 +1,468 @@
+diff --git a/compositor/GenericCompositionPlanner.cpp b/compositor/GenericCompositionPlanner.cpp
+index 32c7e22e..4ed42310 100644
+--- a/compositor/GenericCompositionPlanner.cpp
++++ b/compositor/GenericCompositionPlanner.cpp
+@@ -95,6 +95,8 @@ auto GenericCompositionPlanner::ValidateDisplay(
+   // Initial composition attempt.
+   std::tie(client_start, client_size) = GetClientLayers(display, layers,
+                                                         use_cursor_plane);
++  std::tie(client_start, client_size) = AdjustClientRange(
++      display, layers, client_start, client_size);
+   bool success = validate_and_test();
+ 
+   // Cursor fallback: convert all non-cursor layers to client composition and
+@@ -145,7 +147,7 @@ std::tuple<size_t, size_t> GenericCompositionPlanner::GetClientLayers(
+ }
+ 
+ bool GenericCompositionPlanner::IsClientLayer(const ICompositorDisplay* display,
+-                                              const HwcLayer* layer) {
++                                              const HwcLayer* layer) const {
+   return !HardwareSupportsLayerType(layer->GetSfType()) ||
+          !layer->IsLayerUsableAsDevice() || display->CtmByGpu() ||
+          (layer->GetLayerData().pi.RequireScalingOrPhasing() &&
+diff --git a/compositor/GenericCompositionPlanner.h b/compositor/GenericCompositionPlanner.h
+index be71b820..ec4980f9 100644
+--- a/compositor/GenericCompositionPlanner.h
++++ b/compositor/GenericCompositionPlanner.h
+@@ -16,6 +16,8 @@
+ 
+ #pragma once
+ 
++#include <tuple>
++
+ #include "compositor/CompositionPlanner.h"
+ 
+ namespace android::drm_hwcomposer {
+@@ -31,12 +33,32 @@ class GenericCompositionPlanner : public CompositionPlanner {
+   ValidatedComposition ValidateDisplay(
+       const ICompositorDisplay* display) override;
+ 
++ protected:
++  /* Whether the layer must be composited by the client, whatever the
++   * display controller could do with it.  Backends add the limits of their
++   * hardware here, so that a layer the controller cannot scan out is handed
++   * to the client instead of failing the validation of the whole frame.
++   */
++  virtual bool IsClientLayer(const ICompositorDisplay* display,
++                             const HwcLayer* layer) const;
++
++  /* Called after the layers only the client can take were found; a backend
++   * may widen that client range, keeping it contiguous (the client target
++   * is one layer at the z-order of the lowest client layer), when the
++   * device layers left do not fit the planes that can take them.  The
++   * default leaves the range as it is.
++   */
++  virtual std::tuple<size_t, size_t> AdjustClientRange(
++      const ICompositorDisplay* display,
++      const std::vector<const HwcLayer*>& layers, size_t client_start,
++      size_t client_size) const {
++    return {client_start, client_size};
++  }
++
+  private:
+-  static std::tuple<size_t, size_t> GetClientLayers(
++  std::tuple<size_t, size_t> GetClientLayers(
+       const ICompositorDisplay* display,
+       const std::vector<const HwcLayer*>& layers, bool use_cursor_plane);
+-  static bool IsClientLayer(const ICompositorDisplay* display,
+-                            const HwcLayer* layer);
+ 
+   static CompositionTypeMap GetCompositionTypes(
+       const std::vector<const HwcLayer*>& layers, size_t client_first_z,
+diff --git a/compositor/ICompositorDisplay.h b/compositor/ICompositorDisplay.h
+index 0e6df24a..361b1204 100644
+--- a/compositor/ICompositorDisplay.h
++++ b/compositor/ICompositorDisplay.h
+@@ -43,6 +43,16 @@ class ICompositorDisplay {
+   virtual size_t GetNumAvailablePlanes() const = 0;
+   virtual std::shared_ptr<BindingOwner<DrmPlane>> GetCursorPlane() const = 0;
+ 
++  /* Number of the usable planes whose rotation property accepts a 90 degree
++   * rotation.  Not every window of a controller takes one: the VOP2's AFBC
++   * cluster windows rotate, its Esmart windows only mirror vertically, so a
++   * display controller can have fewer planes that take a rotated layer than
++   * it has planes.  The default is all of them.
++   */
++  virtual size_t GetNumRotationPlanes() const {
++    return GetNumAvailablePlanes();
++  }
++
+   virtual bool TestComposition(
+       CompositionPlanner::ValidatedComposition &composition) const = 0;
+ 
+diff --git a/compositor/LayerToPlaneJoiningPlan.cpp b/compositor/LayerToPlaneJoiningPlan.cpp
+index 9e33d87f..d07838bc 100644
+--- a/compositor/LayerToPlaneJoiningPlan.cpp
++++ b/compositor/LayerToPlaneJoiningPlan.cpp
+@@ -16,6 +16,8 @@
+ 
+ #include "LayerToPlaneJoiningPlan.h"
+ 
++#include <algorithm>
++
+ #include "compositor/LayerData.h"
+ #include "drm/DrmDisplayPipeline.h"
+ #include "drm/DrmPlane.h"
+@@ -30,25 +32,71 @@ auto LayerToPlaneJoiningPlan::CreateLayerToPlaneJoiningPlan(
+ 
+   auto [avail_planes, cursor_plane] = pipe.GetUsablePlanes();
+ 
+-  int z_pos = 0;
+-  for (auto &dhl : composition) {
+-    std::shared_ptr<BindingOwner<DrmPlane>> plane;
+-    /* Skip unsupported planes */
+-    do {
+-      if (avail_planes.empty()) {
+-        return {};
++  /* A layer is scanned out by a plane that takes it; the planes differ
++   * (on the VOP2 only the four AFBC cluster windows rotate or decode
++   * AFBC, the Esmart windows take linear unrotated buffers only).  Assign
++   * the layers with the fewest suitable planes first, so that a rotated
++   * layer gets one of the windows that rotate instead of a plain buffer
++   * having filled it.
++   *
++   * The plan itself keeps the z-order of |composition| (the z position is
++   * the index there; HwcDisplay::CreateFrameUpdateCommit() updates the
++   * client target by that index) while the assignment runs in the order
++   * above.
++   */
++  struct Pending {
++    LayerData layer;
++    int z_pos;
++    size_t valid_planes;
++  };
++  std::vector<Pending> pending;
++  pending.reserve(composition.size());
++  for (size_t i = 0; i < composition.size(); i++) {
++    size_t valid = 0;
++    for (const auto &plane : avail_planes) {
++      if (plane->Get()->IsValidForLayer(&composition[i])) {
++        valid++;
+       }
++    }
++    if (valid == 0) {
++      return {};
++    }
++    pending.push_back({
++        .layer = std::move(composition[i]),
++        .z_pos = static_cast<int>(i),
++        .valid_planes = valid,
++    });
++  }
++  std::stable_sort(pending.begin(), pending.end(),
++                   [](const Pending &a, const Pending &b) {
++                     return a.valid_planes < b.valid_planes;
++                   });
+ 
+-      plane = *avail_planes.begin();
+-      avail_planes.erase(avail_planes.begin());
+-    } while (!plane->Get()->IsValidForLayer(&dhl));
+-
++  struct Assigned {
++    LayerData layer;
++    std::shared_ptr<BindingOwner<DrmPlane>> plane;
++  };
++  std::vector<std::optional<Assigned>> assigned(composition.size());
++  for (auto &p : pending) {
++    auto it = std::find_if(avail_planes.begin(), avail_planes.end(),
++                           [&p](const auto &plane) {
++                             return plane->Get()->IsValidForLayer(&p.layer);
++                           });
++    if (it == avail_planes.end()) {
++      return {};
++    }
++    assigned[p.z_pos] = Assigned{.layer = std::move(p.layer), .plane = *it};
++    avail_planes.erase(it);
++  }
++  for (size_t z = 0; z < assigned.size(); z++) {
++    if (!assigned[z].has_value()) {
++      return {};
++    }
+     LayerToPlaneJoining joining = {
+-        .layer = std::move(dhl),
+-        .plane = plane,
+-        .z_pos = z_pos++,
++        .layer = std::move(assigned[z]->layer),
++        .plane = assigned[z]->plane,
++        .z_pos = static_cast<int>(z),
+     };
+-
+     plan->plan.emplace_back(std::move(joining));
+   }
+ 
+@@ -59,7 +107,7 @@ auto LayerToPlaneJoiningPlan::CreateLayerToPlaneJoiningPlan(
+       plan->plan.emplace_back(
+           LayerToPlaneJoining{.layer = std::move(cursor_layer.value()),
+                               .plane = cursor_plane,
+-                              .z_pos = z_pos++});
++                              .z_pos = static_cast<int>(composition.size())});
+     } else {
+       // Cursor plane can't be used. The cursor layer may need to fallback to
+       // device or client composition.
+diff --git a/drm/DrmPlane.cpp b/drm/DrmPlane.cpp
+index dc8ec8dd..0532ed4c 100644
+--- a/drm/DrmPlane.cpp
++++ b/drm/DrmPlane.cpp
+@@ -16,10 +16,14 @@
+ 
+ #include "DrmPlane.h"
+ 
++#include <drm/drm_fourcc.h>
++#include <drm/drm_mode.h>
++
+ #include <algorithm>
+ #include <cerrno>
+ #include <cinttypes>
+ #include <cstdint>
++#include <cstring>
+ 
+ #include "bufferinfo/BufferInfoGetter.h"
+ #include "drm/DrmColorOp.h"
+@@ -126,6 +130,50 @@ int DrmPlane::Init() {
+ 
+   DrmProperty p;
+ 
++  /* Parse the IN_FORMATS blob (drm_format_modifier_blob) so that a layer
++   * with a modifier (AFBC, ...) is only put on a plane that takes that
++   * format/modifier pair.  Without the blob the check is skipped.
++   */
++  DrmProperty in_formats;
++  if (GetPlaneProperty("IN_FORMATS", in_formats, Presence::kOptional)) {
++    std::vector<uint8_t> data;
++    if (!in_formats.GetBlobData(data) ||
++        data.size() < sizeof(drm_format_modifier_blob)) {
++      ALOGW("Plane %d has an unreadable IN_FORMATS blob", GetId());
++    } else {
++      drm_format_modifier_blob header{};
++      memcpy(&header, data.data(), sizeof(header));
++      const size_t formats_end =
++          header.formats_offset + header.count_formats * sizeof(uint32_t);
++      const size_t modifiers_end = header.modifiers_offset +
++                                   header.count_modifiers *
++                                       sizeof(drm_format_modifier);
++      if (header.version != FORMAT_BLOB_CURRENT ||
++          header.formats_offset > data.size() ||
++          header.modifiers_offset > data.size() ||
++          formats_end > data.size() || modifiers_end > data.size()) {
++        ALOGW("Plane %d has a malformed IN_FORMATS blob", GetId());
++      } else {
++        std::vector<uint32_t> blob_formats(header.count_formats);
++        memcpy(blob_formats.data(), data.data() + header.formats_offset,
++               blob_formats.size() * sizeof(uint32_t));
++        for (uint32_t i = 0; i < header.count_modifiers; i++) {
++          drm_format_modifier entry{};
++          memcpy(&entry,
++                 data.data() + header.modifiers_offset +
++                     i * sizeof(drm_format_modifier),
++                 sizeof(entry));
++          auto &modifier_formats = format_modifiers_[entry.modifier];
++          for (uint32_t j = 0; j < blob_formats.size(); j++) {
++            if ((entry.formats & (1ULL << j)) != 0) {
++              modifier_formats.push_back(blob_formats[j]);
++            }
++          }
++        }
++      }
++    }
++  }
++
+   if (!GetPlaneProperty("type", p)) {
+     return -ENOTSUP;
+   }
+@@ -287,27 +335,52 @@ bool DrmPlane::IsCrtcSupported(const DrmCrtc &crtc) const {
+ }
+ 
+ static uint64_t ToDrmRotation(LayerTransform transform) {
+-  /* DRM/KMS uses counter-clockwise rotations, while HWC API uses
+-   * clockwise. That's why 90 and 270 are swapped here.
++  /* The HWC transform is "flip horizontally/vertically, then rotate 90
++   * degrees clockwise" (common/Transform.aidl); its bits are FLIP_H (1),
++   * FLIP_V (2) and ROT_90 (4), so a layer whose display is rotated 270
++   * degrees arrives as FLIP_H | FLIP_V | ROT_90, all three bits set.
++   *
++   * The DRM rotation property is defined as counter-clockwise, but the
++   * VOP2 driver programs its AFBC rotate bits straight from the DRM bits
++   * and the hardware's ROTATE_90 bit turns the picture clockwise (see
++   * vop2_afbc_transform_offset(): x' = bottom - y, y' = x).  The vendor HWC
++   * maps the HWC bits to DRM the same way (drmhwc2/rockchip/common/
++   * drmlayer.cpp: Rotate90 -> DRM_MODE_ROTATE_90, Rotate270 ->
++   * DRM_MODE_ROTATE_270), and the direction was verified on the panel:
++   * with the two swapped, the VOP2 device composition put the picture 180
++   * degrees off the GPU client composition.
++   *
++   * The VOP2 AFBC transform offset has no case for Y-mirror with a 90
++   * degree rotation; FLIP_V + ROT_90 equals FLIP_H + ROT_270 as a
++   * transformation, i.e. REFLECT_X | ROTATE_270 (x' = y, y' = x), which it
++   * does implement, so that form is returned for it.
++   *
++   * HWC bits: 0 none, 1 flip H, 2 flip V, 3 ROT_180, 4 ROT_90,
++   * 5 flip H + ROT_90, 6 flip V + ROT_90, 7 ROT_270.
+    */
+-  uint64_t rotation = DRM_MODE_ROTATE_0;
+-
+-  if (transform.rotate90) {
+-    rotation |= DRM_MODE_ROTATE_270;
+-  }
+-
+-  if (transform.hflip) {
+-    rotation |= DRM_MODE_REFLECT_X;
+-  }
+-
+-  if (transform.vflip) {
+-    rotation |= DRM_MODE_REFLECT_Y;
++  const uint32_t hwc_transform = (transform.hflip ? 1U : 0U) |
++                                 (transform.vflip ? 2U : 0U) |
++                                 (transform.rotate90 ? 4U : 0U);
++  switch (hwc_transform) {
++    case 0:
++      return DRM_MODE_ROTATE_0;
++    case 1:
++      return DRM_MODE_ROTATE_0 | DRM_MODE_REFLECT_X;
++    case 2:
++      return DRM_MODE_ROTATE_0 | DRM_MODE_REFLECT_Y;
++    case 3:
++      return DRM_MODE_ROTATE_0 | DRM_MODE_REFLECT_X | DRM_MODE_REFLECT_Y;
++    case 4:
++      return DRM_MODE_ROTATE_90;
++    case 5:
++      return DRM_MODE_ROTATE_90 | DRM_MODE_REFLECT_X;
++    case 6:
++      return DRM_MODE_ROTATE_270 | DRM_MODE_REFLECT_X;
++    case 7:
++      return DRM_MODE_ROTATE_270;
++    default:
++      return DRM_MODE_ROTATE_0;
+   }
+-
+-  // TODO(nobody): Respect transform_enum_mask_ to find alternative rotation
+-  // values
+-
+-  return rotation;
+ }
+ 
+ bool DrmPlane::IsValidForLayer(const LayerData *layer) {
+@@ -322,6 +395,17 @@ bool DrmPlane::IsValidForLayer(const LayerData *layer) {
+     return false;
+   }
+ 
++  uint64_t modifier = layer->bi->modifiers[0];
++  if (modifier == DRM_FORMAT_MOD_INVALID) {
++    modifier = DRM_FORMAT_MOD_LINEAR;
++  }
++  if (!IsModifierSupported(layer->bi->format, modifier)) {
++    ALOGV("Plane %d does not take modifier 0x%" PRIx64 " for format %c%c%c%c",
++          GetId(), modifier, layer->bi->format, layer->bi->format >> 8,
++          layer->bi->format >> 16, layer->bi->format >> 24);
++    return false;
++  }
++
+   if (!alpha_property_ && layer->pi.alpha != kAlphaOpaque) {
+     ALOGV("Alpha is not supported on plane %d", GetId());
+     return false;
+@@ -349,6 +433,19 @@ bool DrmPlane::IsFormatSupported(uint32_t format) const {
+          std::end(formats_);
+ }
+ 
++bool DrmPlane::IsModifierSupported(uint32_t format, uint64_t modifier) const {
++  if (format_modifiers_.empty()) {
++    /* No IN_FORMATS property: cannot tell, keep the old behaviour. */
++    return true;
++  }
++  auto it = format_modifiers_.find(modifier);
++  if (it == format_modifiers_.end()) {
++    return false;
++  }
++  return std::find(it->second.begin(), it->second.end(), format) !=
++         it->second.end();
++}
++
+ bool DrmPlane::HasNonRgbFormat() const {
+   return std::find_if_not(std::begin(formats_), std::end(formats_),
+                           [](uint32_t format) {
+diff --git a/drm/DrmPlane.h b/drm/DrmPlane.h
+index 083d1135..8bf37b6c 100644
+--- a/drm/DrmPlane.h
++++ b/drm/DrmPlane.h
+@@ -17,8 +17,10 @@
+ #pragma once
+ 
+ #include <xf86drmMode.h>
++#include <drm/drm_mode.h>
+ 
+ #include <cstdint>
++#include <map>
+ #include <vector>
+ 
+ #include "compositor/LayerData.h"
+@@ -72,8 +74,17 @@ class DrmPlane : public PipelineBindable<DrmPlane> {
+   }
+ 
+   bool IsFormatSupported(uint32_t format) const;
++  bool IsModifierSupported(uint32_t format, uint64_t modifier) const;
+   bool HasNonRgbFormat() const;
+ 
++  /* Whether the plane's rotation property takes a 90 degree rotation (the
++   * VOP2 windows that decode AFBC rotate; the Esmart ones only mirror).
++   */
++  bool SupportsRotation() const {
++    return (transform_enum_mask_ &
++            (DRM_MODE_ROTATE_90 | DRM_MODE_ROTATE_270)) != 0;
++  }
++
+   auto AtomicSetState(drmModeAtomicReq &pset, LayerData &layer, uint32_t zpos,
+                       uint32_t crtc_id, DstRectInfo &whole_display_rect,
+                       DrmModeUserPropertyBlobUnique &damage_out) const -> int;
+@@ -116,6 +127,12 @@ class DrmPlane : public PipelineBindable<DrmPlane> {
+ 
+   std::vector<uint32_t> formats_;
+ 
++  /* The plane's IN_FORMATS blob: the formats each DRM modifier accepts.
++   * Empty when the plane has no IN_FORMATS property (then any modifier of
++   * a supported format is taken to be fine, as before).
++   */
++  std::map<uint64_t, std::vector<uint32_t>> format_modifiers_;
++
+   DrmProperty crtc_property_;
+   DrmProperty fb_property_;
+   DrmProperty crtc_x_property_;
+diff --git a/hwc/HwcDisplay.cpp b/hwc/HwcDisplay.cpp
+index 7f3b7ee1..f76be104 100644
+--- a/hwc/HwcDisplay.cpp
++++ b/hwc/HwcDisplay.cpp
+@@ -39,6 +39,7 @@
+ #include "drm/DrmDisplayPipeline.h"
+ #include "drm/DrmFbImporter.h"
+ #include "drm/DrmHwc.h"
++#include "drm/DrmPlane.h"
+ #include "drm/VSyncWorker.h"
+ #include "hwc/HwcLayer.h"
+ #include "stats/DisplayConfigurationResultReporter.h"
+@@ -1259,6 +1260,16 @@ size_t HwcDisplay::GetNumAvailablePlanes() const {
+   return pipeline_->GetUsablePlanes().first.size();
+ }
+ 
++size_t HwcDisplay::GetNumRotationPlanes() const {
++  size_t count = 0;
++  for (const auto &plane : pipeline_->GetUsablePlanes().first) {
++    if (plane->Get()->SupportsRotation()) {
++      ++count;
++    }
++  }
++  return count;
++}
++
+ std::shared_ptr<BindingOwner<DrmPlane>> HwcDisplay::GetCursorPlane() const {
+   return pipeline_->GetUsablePlanes().second;
+ }
+diff --git a/hwc/HwcDisplay.h b/hwc/HwcDisplay.h
+index efbeb49b..5f17e570 100644
+--- a/hwc/HwcDisplay.h
++++ b/hwc/HwcDisplay.h
+@@ -231,6 +231,7 @@ class HwcDisplay : public ICompositorDisplay {
+   }
+ 
+   size_t GetNumAvailablePlanes() const override;
++  size_t GetNumRotationPlanes() const override;
+   std::shared_ptr<BindingOwner<DrmPlane>> GetCursorPlane() const override;
+ 
+   bool CtmByGpu() const override;

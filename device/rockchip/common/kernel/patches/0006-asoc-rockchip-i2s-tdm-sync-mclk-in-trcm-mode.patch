@@ -1,0 +1,37 @@
+From: LineageOS Rockchip port
+Subject: [PATCH] ASoC: rockchip: i2s-tdm: program both MCLKs in TRCM mode
+
+In TRCM mode TX and RX share BCLK/LRCK, but the RX block is still clocked
+from mclk_rx internally.  Rockchip's BSP driver programs both mclk_tx and
+mclk_rx with the same rate; the mainline driver only sets the clock of the
+substream being opened and leaves the sibling at its boot rate (e.g. 12
+MHz instead of 12.288 MHz).  On the Fily 8 Pro (I2S0_8CH with
+rockchip,trcm-sync-tx-only, ES8388 at 48 kHz / 12.288 MHz) the ASRC-style
+RX path then returns all 0xffff.  Set the other MCLK to the same rate when
+the two domains are trcm-synced.
+---
+--- a/sound/soc/rockchip/rockchip_i2s_tdm.c
++++ b/sound/soc/rockchip/rockchip_i2s_tdm.c
+@@ -679,6 +679,22 @@
+ 		if (err)
+ 			return err;
+ 
++		/*
++		 * In TRCM mode the TX and RX domains share BCLK/LRCK but the RX
++		 * block is still clocked from mclk_rx internally.  Rockchip's
++		 * BSP driver programs both mclk_tx and mclk_rx with the same
++		 * rate; leaving mclk_rx at its boot rate (e.g. 12 MHz instead of
++		 * 12.288 MHz) makes the async RX capture path return all 0xffff.
++		 */
++		if (i2s_tdm->clk_trcm) {
++			struct clk *other = (mclk == i2s_tdm->mclk_tx) ?
++					    i2s_tdm->mclk_rx : i2s_tdm->mclk_tx;
++
++			err = clk_set_rate(other, mclk_rate);
++			if (err)
++				return err;
++		}
++
+ 		mclk_rate = clk_get_rate(mclk);
+ 		bclk_rate = i2s_tdm->frame_width * params_rate(params);
+ 		if (!bclk_rate)

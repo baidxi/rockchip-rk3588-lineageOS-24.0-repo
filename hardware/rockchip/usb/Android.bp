@@ -1,0 +1,95 @@
+//
+// Copyright (C) 2026 The LineageOS Project
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//      http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+//
+
+package {
+    default_applicable_licenses: ["hardware_rockchip_usb_license"],
+}
+
+license {
+    name: "hardware_rockchip_usb_license",
+    visibility: [":__subpackages__"],
+    license_kinds: [
+        "SPDX-license-identifier-Apache-2.0",
+    ],
+    license_text: ["LICENSE"],
+}
+
+// IUsb (android.hardware.usb) AIDL service on the mainline Type-C class
+// (fusb302/tcpm and the RK3588S USB dual-role controller).  Same interface as
+// AOSP's android.hardware.usb-service.example, with port enumeration that
+// ignores the partner/cable/plug entries of /sys/class/typec and init
+// permissions to write the Type-C role attributes.
+cc_binary {
+    name: "android.hardware.usb-service.rockchip",
+    relative_install_path: "hw",
+    init_rc: ["android.hardware.usb-service.rockchip.rc"],
+    vintf_fragments: ["android.hardware.usb-service.rockchip.xml"],
+    vendor: true,
+    srcs: [
+        "service_usb.cpp",
+        "Usb.cpp",
+    ],
+    shared_libs: [
+        "android.hardware.usb-V4-ndk",
+        "libbase",
+        "libbinder_ndk",
+        "libcutils",
+        "liblog",
+        "libutils",
+        "libprotobuf-cpp-lite",
+        "server_configurable_flags",
+        "libaconfig_storage_read_api_cc",
+    ],
+    static_libs: [
+        "libusbutils",
+        "android.hardware.usb.flags-aconfig-cc-lib",
+    ],
+}
+
+// IUsbGadget on the mainline configfs gadget (dwc3 on RK3588S and later).
+// libusbconfigfs-2 is AOSP's configfs helper (MonitorFfs, linkFunction, ...).
+cc_binary {
+    name: "android.hardware.usb.gadget-service.rockchip",
+    relative_install_path: "hw",
+    init_rc: ["android.hardware.usb.gadget-service.rockchip.rc"],
+    vintf_fragments: ["android.hardware.usb.gadget-service.rockchip.xml"],
+    vendor: true,
+    srcs: [
+        "service_gadget.cpp",
+        "UsbGadget.cpp",
+    ],
+    cflags: ["-Wall", "-Werror"],
+    static_libs: ["libusbconfigfs-2"],
+    shared_libs: [
+        // libusbconfigfs-2 is typed with the HIDL enums
+        "android.hardware.usb.gadget@1.0",
+        "android.hardware.usb.gadget@1.1",
+        "android.hardware.usb.gadget@1.2",
+        "android.hardware.usb.gadget-V1-ndk",
+        "libbase",
+        "libbinder_ndk",
+        "liblog",
+        "libutils",
+    ],
+}
+
+// Gadget tree and FunctionFS mounts the HAL relies on.
+prebuilt_etc {
+    name: "init.rk30board.usb.rc",
+    src: "init.rk30board.usb.rc",
+    sub_dir: "init",
+    vendor: true,
+}

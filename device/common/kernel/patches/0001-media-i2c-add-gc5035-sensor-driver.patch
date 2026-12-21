@@ -1,0 +1,710 @@
+From: LineageOS Rockchip port
+Subject: [PATCH] media: i2c: add GalaxyCore GC5035 sensor driver
+
+Add a minimal V4L2 subdevice driver for the GalaxyCore GC5035 5MP MIPI
+CSI-2 sensor, used as the front camera on the Fily 8 Pro (i2c5 @0x37,
+24 MHz xvclk, 2 data lanes, active-low reset and powerdown).
+
+The driver implements power sequencing, the chip ID check, the
+2592x1944 30fps mode as SBGGR10, stream start/stop, and the controls a
+capture pipeline drives the sensor with: exposure (lines), analog gain
+(the sensor's gain codes, in 1/64), digital gain (in 1/256) and the
+vertical blanking.  They are programmed when the stream starts and,
+while it runs, as they change; the defaults are what the mode ran with
+before (exposure 1984 lines, frame length 2000, AGC code 16, digital
+1.0x).
+---
+--- /dev/null
++++ b/drivers/media/i2c/gc5035.c
+@@ -0,0 +1,660 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * GalaxyCore GC5035 5MP camera sensor driver (MIPI CSI-2, 2 lanes)
++ *
++ * Minimal V4L2 subdevice driver: power sequencing, chip ID check, RAW10
++ * SBGGR10 format and the 2592x1944 30fps mode used by the front camera, with
++ * the controls a capture pipeline drives it with: exposure, analog and
++ * digital gain, and the vertical blanking (the frame length).  They are
++ * programmed when the stream starts and, while it runs, as they change.
++ */
++
++#include <linux/clk.h>
++#include <linux/delay.h>
++#include <linux/gpio/consumer.h>
++#include <linux/i2c.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/regulator/consumer.h>
++
++#include <media/media-entity.h>
++#include <media/v4l2-common.h>
++#include <media/v4l2-ctrls.h>
++#include <media/v4l2-fwnode.h>
++#include <media/v4l2-subdev.h>
++
++#define GC5035_CHIP_ID			0x5035
++#define GC5035_REG_CHIP_ID_H		0xf0
++#define GC5035_REG_CHIP_ID_L		0xf1
++
++#define GC5035_REG_PAGE		0xfe
++#define GC5035_REG_STREAM		0x3e
++#define GC5035_STREAM_STANDBY		0x01
++#define GC5035_STREAM_ON		0x91
++
++#define GC5035_XVCLK_FREQ		24000000
++#define GC5035_WIDTH			2592
++#define GC5035_HEIGHT			1944
++#define GC5035_LINK_FREQ		438000000ULL
++
++/*
++ * Timing of the mode: 2920 pixels a line at the pixel rate of 175.2 MHz
++ * (438 MHz link frequency, 2 lanes, RAW10), 2000 lines a frame, 30 fps.
++ * The exposure counts lines; the frame length is the height plus the
++ * vertical blanking.
++ */
++#define GC5035_PIXEL_RATE		175200000ULL
++#define GC5035_HTS			2920
++#define GC5035_VTS_DEF			2000
++#define GC5035_VTS_MAX			0x1fff
++#define GC5035_EXPOSURE_MIN		4
++#define GC5035_EXPOSURE_MARGIN		16
++
++#define GC5035_REG_EXPOSURE_H		0x03
++#define GC5035_REG_EXPOSURE_L		0x04
++#define GC5035_REG_VTS_H			0x41
++#define GC5035_REG_VTS_L			0x42
++#define GC5035_REG_AGAIN			0xb6
++#define GC5035_REG_DGAIN_INT		0xb1
++#define GC5035_REG_DGAIN_FRAC		0xb2
++
++/* The analog gain register takes a code; this is the gain of each code, in
++ * 1/64 (the sensor's register description). */
++static const struct gc5035_gain {
++	u16 gain;
++	u8 code;
++} gc5035_gains[] = {
++	{ 64, 0 }, { 76, 1 }, { 90, 2 }, { 106, 3 }, { 126, 8 },
++	{ 150, 9 }, { 179, 10 }, { 211, 11 }, { 250, 12 }, { 301, 13 },
++	{ 358, 14 }, { 427, 15 }, { 499, 16 }, { 589, 17 }, { 704, 18 },
++	{ 830, 19 }, { 998, 20 },
++};
++
++static const s64 gc5035_link_freqs[] = {
++	GC5035_LINK_FREQ,
++};
++
++
++struct gc5035_reg {
++	u8 reg;
++	u8 val;
++};
++
++struct gc5035 {
++	struct device *dev;
++	struct i2c_client *client;
++	struct clk *xvclk;
++	struct gpio_desc *reset_gpio;
++	struct gpio_desc *pwdn_gpio;
++	struct regulator *avdd;
++
++	struct v4l2_subdev sd;
++	struct media_pad pad;
++		struct v4l2_ctrl_handler ctrl_handler;
++	struct v4l2_ctrl *exposure;
++	struct v4l2_ctrl *vblank;
++	struct mutex lock;		/* also the lock of the controls */
++	bool streaming;
++};
++
++static inline struct gc5035 *to_gc5035(struct v4l2_subdev *sd)
++{
++	return container_of(sd, struct gc5035, sd);
++}
++
++/* GC5035 24MHz xvclk, 2-lane MIPI, 2592x1944 */
++static const struct gc5035_reg gc5035_init_regs[] = {
++	/* system */
++	{ 0xfc, 0x01 }, { 0xf4, 0x40 }, { 0xf5, 0xe9 }, { 0xf6, 0x14 },
++	{ 0xf8, 0x49 }, { 0xf9, 0x82 }, { 0xfa, 0x00 }, { 0xfc, 0x81 },
++	{ 0xfe, 0x00 }, { 0x36, 0x01 }, { 0xd3, 0x87 }, { 0x36, 0x00 },
++	{ 0x33, 0x00 }, { 0xfe, 0x03 }, { 0x01, 0xe7 }, { 0xf7, 0x01 },
++	{ 0xfc, 0x8f }, { 0xfc, 0x8f }, { 0xfc, 0x8e }, { 0xfe, 0x00 },
++	{ 0xee, 0x30 }, { 0x87, 0x18 }, { 0xfe, 0x01 }, { 0x8c, 0x90 },
++	{ 0xfe, 0x00 },
++
++	/* analog & CISCTL */
++	{ 0xfe, 0x00 }, { 0x05, 0x02 }, { 0x06, 0xda }, { 0x9d, 0x0c },
++	{ 0x09, 0x00 }, { 0x0a, 0x04 }, { 0x0b, 0x00 }, { 0x0c, 0x03 },
++	{ 0x0d, 0x07 }, { 0x0e, 0xa8 }, { 0x0f, 0x0a }, { 0x10, 0x30 },
++	{ 0x11, 0x02 }, { 0x17, 0x83 }, { 0x19, 0x05 }, { 0xfe, 0x02 },
++	{ 0x30, 0x03 }, { 0x31, 0x03 }, { 0xfe, 0x00 }, { 0xd9, 0xc0 },
++	{ 0x1b, 0x20 }, { 0x21, 0x48 }, { 0x28, 0x22 }, { 0x29, 0x58 },
++	{ 0x44, 0x20 }, { 0x4b, 0x10 }, { 0x4e, 0x1a }, { 0x50, 0x11 },
++	{ 0x52, 0x33 }, { 0x53, 0x44 }, { 0x55, 0x10 }, { 0x5b, 0x11 },
++	{ 0xc5, 0x02 }, { 0x8c, 0x1a }, { 0xfe, 0x02 }, { 0x33, 0x05 },
++	{ 0x32, 0x38 }, { 0xfe, 0x00 }, { 0x91, 0x80 }, { 0x92, 0x28 },
++	{ 0x93, 0x20 }, { 0x95, 0xa0 }, { 0x96, 0xe0 }, { 0xd5, 0xfc },
++	{ 0x97, 0x28 }, { 0x16, 0x0c }, { 0x1a, 0x1a }, { 0x1f, 0x11 },
++	{ 0x20, 0x10 }, { 0x46, 0xe3 }, { 0x4a, 0x04 }, { 0x54, 0x03 },
++	{ 0x62, 0x00 }, { 0x72, 0xcf }, { 0x73, 0xc9 }, { 0x7a, 0x05 },
++	{ 0x7d, 0xcc }, { 0x90, 0x00 }, { 0xce, 0x98 }, { 0xd0, 0xb2 },
++	{ 0xd2, 0x40 }, { 0xe6, 0xe0 }, { 0xfe, 0x02 }, { 0x12, 0x01 },
++	{ 0x13, 0x01 }, { 0x14, 0x01 }, { 0x15, 0x02 }, { 0x22, 0xfc },
++	{ 0x91, 0x00 }, { 0x92, 0x00 }, { 0x93, 0x00 }, { 0x94, 0x00 },
++	{ 0xfe, 0x00 }, { 0xfc, 0x88 }, { 0xfe, 0x10 }, { 0xfe, 0x00 },
++	{ 0xfc, 0x8e }, { 0xfe, 0x00 }, { 0xfe, 0x00 }, { 0xfe, 0x00 },
++	{ 0xfc, 0x88 }, { 0xfe, 0x10 }, { 0xfe, 0x00 }, { 0xfc, 0x8e },
++	{ 0xfe, 0x00 },
++
++	/* gain */
++	{ 0xfe, 0x00 }, { 0xb0, 0x6e }, { 0xb1, 0x01 }, { 0xb2, 0x00 },
++	{ 0xb3, 0x00 }, { 0xb4, 0x00 }, { 0xb6, 0x00 },
++
++	/* ISP */
++	{ 0xfe, 0x01 }, { 0x53, 0x00 }, { 0x89, 0x03 }, { 0x60, 0x40 },
++	{ 0x87, 0x50 },
++
++	/* black level */
++	{ 0xfe, 0x01 }, { 0x42, 0x21 }, { 0x49, 0x03 }, { 0x4a, 0xff },
++	{ 0x4b, 0xc0 }, { 0x55, 0x00 },
++
++	/* anti blooming */
++	{ 0xfe, 0x01 }, { 0x41, 0x28 }, { 0x4c, 0x00 }, { 0x4d, 0x00 },
++	{ 0x4e, 0x3c }, { 0x44, 0x08 }, { 0x48, 0x01 },
++
++	/* crop 2592x1944 */
++	{ 0xfe, 0x01 }, { 0x91, 0x00 }, { 0x92, 0x08 }, { 0x93, 0x00 },
++	{ 0x94, 0x07 }, { 0x95, 0x07 }, { 0x96, 0x98 }, { 0x97, 0x0a },
++	{ 0x98, 0x20 }, { 0x99, 0x00 },
++
++	/* MIPI */
++	{ 0xfe, 0x03 }, { 0x02, 0x57 }, { 0x03, 0xb7 }, { 0x15, 0x14 },
++	{ 0x18, 0x0f }, { 0x21, 0x22 }, { 0x22, 0x06 }, { 0x23, 0x48 },
++	{ 0x24, 0x12 }, { 0x25, 0x28 }, { 0x26, 0x08 }, { 0x29, 0x06 },
++	{ 0x2a, 0x58 }, { 0x2b, 0x08 }, { 0xfe, 0x01 }, { 0x8c, 0x10 },
++	{ 0xfe, 0x00 }, { 0x3e, 0x01 },
++};
++
++static int gc5035_read(struct gc5035 *s, u8 reg, u8 *val)
++{
++	struct i2c_client *client = s->client;
++	struct i2c_msg msgs[2];
++	u8 buf[1];
++	int ret;
++
++	buf[0] = reg;
++
++	msgs[0].addr = client->addr;
++	msgs[0].flags = 0;
++	msgs[0].len = 1;
++	msgs[0].buf = buf;
++
++	msgs[1].addr = client->addr;
++	msgs[1].flags = I2C_M_RD;
++	msgs[1].len = 1;
++	msgs[1].buf = val;
++
++	ret = i2c_transfer(client->adapter, msgs, 2);
++	if (ret < 0)
++		return ret;
++	return ret == 2 ? 0 : -EIO;
++}
++
++static int gc5035_write(struct gc5035 *s, u8 reg, u8 val)
++{
++	struct i2c_client *client = s->client;
++	struct i2c_msg msg;
++	u8 buf[2] = { reg, val };
++
++	msg.addr = client->addr;
++	msg.flags = 0;
++	msg.len = 2;
++	msg.buf = buf;
++
++	return i2c_transfer(client->adapter, &msg, 1) == 1 ? 0 : -EIO;
++}
++
++static int gc5035_write_regs(struct gc5035 *s, const struct gc5035_reg *regs,
++			     unsigned int num)
++{
++	unsigned int i;
++	int ret;
++
++	for (i = 0; i < num; i++) {
++		ret = gc5035_write(s, regs[i].reg, regs[i].val);
++		if (ret)
++			return ret;
++	}
++	return 0;
++}
++
++static int gc5035_power_on(struct gc5035 *s)
++{
++	int ret;
++
++	ret = clk_set_rate(s->xvclk, GC5035_XVCLK_FREQ);
++	if (ret)
++		dev_warn(s->dev, "failed to set xvclk rate: %d\n", ret);
++
++	ret = clk_prepare_enable(s->xvclk);
++	if (ret) {
++		dev_err(s->dev, "failed to enable xvclk: %d\n", ret);
++		return ret;
++	}
++
++	/* keep reset asserted while powering up */
++	gpiod_set_value_cansleep(s->reset_gpio, 1);
++
++	ret = regulator_enable(s->avdd);
++	if (ret) {
++		dev_err(s->dev, "failed to enable avdd: %d\n", ret);
++		goto err_clk;
++	}
++	usleep_range(1000, 1100);
++
++	/* release reset and powerdown */
++	gpiod_set_value_cansleep(s->reset_gpio, 0);
++	usleep_range(500, 1000);
++
++	gpiod_set_value_cansleep(s->pwdn_gpio, 0);
++
++	/* 8192 xvclk cycles before the first SCCB transaction */
++	usleep_range(400, 800);
++	return 0;
++
++err_clk:
++	clk_disable_unprepare(s->xvclk);
++	return ret;
++}
++
++static void gc5035_power_off(struct gc5035 *s)
++{
++	gpiod_set_value_cansleep(s->pwdn_gpio, 1);
++	clk_disable_unprepare(s->xvclk);
++	gpiod_set_value_cansleep(s->reset_gpio, 1);
++	regulator_disable(s->avdd);
++}
++
++/* Called with s->lock held (it is the lock of the control handler). */
++static int gc5035_set_ctrl(struct v4l2_ctrl *ctrl)
++{
++	struct gc5035 *s = container_of(ctrl->handler, struct gc5035, ctrl_handler);
++	unsigned int i, lines;
++	u8 code;
++	int ret;
++
++	/* The exposure cannot be longer than the frame. */
++	if (ctrl->id == V4L2_CID_VBLANK)
++		__v4l2_ctrl_modify_range(s->exposure, GC5035_EXPOSURE_MIN,
++					 GC5035_HEIGHT + ctrl->val - GC5035_EXPOSURE_MARGIN,
++					 1, s->exposure->default_value);
++
++	/* Without the stream the sensor is off: the values wait for its start. */
++	if (!s->streaming)
++		return 0;
++
++	switch (ctrl->id) {
++	case V4L2_CID_VBLANK:
++		lines = GC5035_HEIGHT + ctrl->val;
++		ret = gc5035_write(s, GC5035_REG_VTS_H, lines >> 8) ?:
++		      gc5035_write(s, GC5035_REG_VTS_L, lines & 0xff);
++		break;
++	case V4L2_CID_EXPOSURE:
++		/* The sensor counts pairs of lines. */
++		lines = ctrl->val & ~1U;
++		ret = gc5035_write(s, GC5035_REG_EXPOSURE_H, lines >> 8) ?:
++		      gc5035_write(s, GC5035_REG_EXPOSURE_L, lines & 0xff);
++		break;
++	case V4L2_CID_ANALOGUE_GAIN:
++		/* The code of the most gain that is not more than asked for. */
++		code = gc5035_gains[0].code;
++		for (i = 0; i < ARRAY_SIZE(gc5035_gains); i++) {
++			if (gc5035_gains[i].gain <= ctrl->val)
++				code = gc5035_gains[i].code;
++		}
++		ret = gc5035_write(s, GC5035_REG_AGAIN, code);
++		break;
++	case V4L2_CID_DIGITAL_GAIN:
++		/* 1/256 units: an integer part and a fraction of 256. */
++		ret = gc5035_write(s, GC5035_REG_DGAIN_INT, ctrl->val >> 8) ?:
++		      gc5035_write(s, GC5035_REG_DGAIN_FRAC, ctrl->val & 0xff);
++		break;
++	default:
++		ret = -EINVAL;
++		break;
++	}
++	return ret;
++}
++
++static const struct v4l2_ctrl_ops gc5035_ctrl_ops = {
++	.s_ctrl = gc5035_set_ctrl,
++};
++
++static int gc5035_init_controls(struct gc5035 *s)
++{
++	struct v4l2_ctrl_handler *handler = &s->ctrl_handler;
++	struct v4l2_ctrl *ctrl;
++	const unsigned int vblank = GC5035_VTS_DEF - GC5035_HEIGHT;
++	const unsigned int hblank = GC5035_HTS - GC5035_WIDTH;
++
++	v4l2_ctrl_handler_init(handler, 8);
++	handler->lock = &s->lock;
++
++	ctrl = v4l2_ctrl_new_int_menu(handler, NULL, V4L2_CID_LINK_FREQ,
++				      ARRAY_SIZE(gc5035_link_freqs) - 1, 0,
++				      gc5035_link_freqs);
++	if (ctrl)
++		ctrl->flags |= V4L2_CTRL_FLAG_READ_ONLY;
++	/* pixel rate = link frequency * 2 * lanes / bpp */
++	v4l2_ctrl_new_std(handler, NULL, V4L2_CID_PIXEL_RATE, 0, GC5035_PIXEL_RATE,
++			  1, GC5035_PIXEL_RATE);
++	ctrl = v4l2_ctrl_new_std(handler, NULL, V4L2_CID_HBLANK, hblank, hblank, 1,
++				 hblank);
++	if (ctrl)
++		ctrl->flags |= V4L2_CTRL_FLAG_READ_ONLY;
++	/* The frame may only get longer than in the mode's timing. */
++	s->vblank = v4l2_ctrl_new_std(handler, &gc5035_ctrl_ops, V4L2_CID_VBLANK,
++				      vblank, GC5035_VTS_MAX - GC5035_HEIGHT, 1,
++				      vblank);
++	s->exposure = v4l2_ctrl_new_std(handler, &gc5035_ctrl_ops,
++					V4L2_CID_EXPOSURE, GC5035_EXPOSURE_MIN,
++					GC5035_VTS_DEF - GC5035_EXPOSURE_MARGIN, 1,
++					GC5035_VTS_DEF - GC5035_EXPOSURE_MARGIN);
++	/* Gains in 1/64 and in 1/256; the defaults are what the mode ran with
++	 * before the driver had controls (AGC code 16, digital 1x). */
++	v4l2_ctrl_new_std(handler, &gc5035_ctrl_ops, V4L2_CID_ANALOGUE_GAIN,
++			  gc5035_gains[0].gain, gc5035_gains[ARRAY_SIZE(gc5035_gains) - 1].gain,
++			  1, 499);
++	v4l2_ctrl_new_std(handler, &gc5035_ctrl_ops, V4L2_CID_DIGITAL_GAIN,
++			  256, 4096, 1, 256);
++	return handler->error;
++}
++
++static int gc5035_s_stream(struct v4l2_subdev *sd, int on)
++{
++	struct gc5035 *s = to_gc5035(sd);
++	int ret = 0;
++
++	mutex_lock(&s->lock);
++
++	if (on == s->streaming)
++		goto out;
++
++	if (on) {
++		ret = gc5035_power_on(s);
++		if (ret)
++			goto out;
++
++		ret = gc5035_write_regs(s, gc5035_init_regs,
++					ARRAY_SIZE(gc5035_init_regs));
++		/* The frame length, exposure and gains live on page 0. */
++		if (!ret)
++			ret = gc5035_write(s, GC5035_REG_PAGE, 0x00);
++		/*
++		 * The controls write through from here on: the sensor is on,
++		 * and their values go in before the stream register.
++		 */
++		s->streaming = true;
++		if (!ret)
++			ret = __v4l2_ctrl_handler_setup(&s->ctrl_handler);
++		if (!ret)
++			ret = gc5035_write(s, GC5035_REG_PAGE, 0x00) ?:
++			      gc5035_write(s, GC5035_REG_STREAM,
++					    GC5035_STREAM_ON);
++		if (ret) {
++			dev_err(s->dev, "failed to start stream: %d\n", ret);
++			s->streaming = false;
++			gc5035_power_off(s);
++			goto out;
++		}
++	} else {
++		gc5035_write(s, GC5035_REG_PAGE, 0x00);
++		gc5035_write(s, GC5035_REG_STREAM, GC5035_STREAM_STANDBY);
++		gc5035_power_off(s);
++		s->streaming = false;
++	}
++
++out:
++	mutex_unlock(&s->lock);
++	return ret;
++}
++
++static int gc5035_enum_mbus_code(struct v4l2_subdev *sd,
++				 struct v4l2_subdev_state *state,
++				 struct v4l2_subdev_mbus_code_enum *code)
++{
++	if (code->index > 0)
++		return -EINVAL;
++	code->code = MEDIA_BUS_FMT_SBGGR10_1X10;
++	return 0;
++}
++
++static int gc5035_enum_frame_size(struct v4l2_subdev *sd,
++				  struct v4l2_subdev_state *state,
++				  struct v4l2_subdev_frame_size_enum *fse)
++{
++	if (fse->index > 0)
++		return -EINVAL;
++	if (fse->code != MEDIA_BUS_FMT_SBGGR10_1X10)
++		return -EINVAL;
++
++	fse->min_width = GC5035_WIDTH;
++	fse->max_width = GC5035_WIDTH;
++	fse->min_height = GC5035_HEIGHT;
++	fse->max_height = GC5035_HEIGHT;
++	return 0;
++}
++
++static int gc5035_set_fmt(struct v4l2_subdev *sd,
++			  struct v4l2_subdev_state *state,
++			  struct v4l2_subdev_format *fmt)
++{
++	fmt->format.code = MEDIA_BUS_FMT_SBGGR10_1X10;
++	fmt->format.width = GC5035_WIDTH;
++	fmt->format.height = GC5035_HEIGHT;
++	fmt->format.field = V4L2_FIELD_NONE;
++	fmt->format.colorspace = V4L2_COLORSPACE_RAW;
++	*v4l2_subdev_state_get_format(state, 0) = fmt->format;
++	return 0;
++}
++
++static int gc5035_init_state(struct v4l2_subdev *sd,
++			     struct v4l2_subdev_state *state)
++{
++	struct v4l2_subdev_format fmt = {
++		.which = V4L2_SUBDEV_FORMAT_TRY,
++	};
++
++	return gc5035_set_fmt(sd, state, &fmt);
++}
++
++static const struct v4l2_subdev_pad_ops gc5035_pad_ops = {
++	.enum_mbus_code = gc5035_enum_mbus_code,
++	.enum_frame_size = gc5035_enum_frame_size,
++	.get_fmt = v4l2_subdev_get_fmt,
++	.set_fmt = gc5035_set_fmt,
++};
++
++static const struct v4l2_subdev_video_ops gc5035_video_ops = {
++	.s_stream = gc5035_s_stream,
++};
++
++static const struct v4l2_subdev_ops gc5035_subdev_ops = {
++	.pad = &gc5035_pad_ops,
++	.video = &gc5035_video_ops,
++};
++
++static const struct v4l2_subdev_internal_ops gc5035_internal_ops = {
++	.init_state = gc5035_init_state,
++};
++
++static int gc5035_check_id(struct gc5035 *s)
++{
++	u8 hi, lo;
++	int ret;
++
++	ret = gc5035_read(s, GC5035_REG_CHIP_ID_H, &hi);
++	if (ret)
++		return ret;
++	ret = gc5035_read(s, GC5035_REG_CHIP_ID_L, &lo);
++	if (ret)
++		return ret;
++
++	if (((hi << 8) | lo) != GC5035_CHIP_ID) {
++		dev_err(s->dev, "unexpected chip id 0x%02x%02x\n", hi, lo);
++		return -ENODEV;
++	}
++	return 0;
++}
++
++static int gc5035_parse_endpoint(struct gc5035 *s)
++{
++	struct v4l2_fwnode_endpoint vep = {
++		.bus_type = V4L2_MBUS_CSI2_DPHY,
++	};
++	struct fwnode_handle *ep;
++	int ret;
++
++	ep = fwnode_graph_get_next_endpoint(dev_fwnode(s->dev), NULL);
++	if (!ep)
++		return dev_err_probe(s->dev, -ENODEV, "no endpoint\n");
++
++	ret = v4l2_fwnode_endpoint_parse(ep, &vep);
++	fwnode_handle_put(ep);
++	if (ret)
++		return dev_err_probe(s->dev, ret, "failed to parse endpoint\n");
++
++	if (vep.bus.mipi_csi2.num_data_lanes != 2)
++		return dev_err_probe(s->dev, -EINVAL,
++				     "unsupported data lanes %u\n",
++				     vep.bus.mipi_csi2.num_data_lanes);
++	return 0;
++}
++
++static int gc5035_probe(struct i2c_client *client)
++{
++	struct device *dev = &client->dev;
++	struct v4l2_subdev *sd;
++	struct gc5035 *s;
++	int ret;
++
++	s = devm_kzalloc(dev, sizeof(*s), GFP_KERNEL);
++	if (!s)
++		return -ENOMEM;
++
++	s->dev = dev;
++	s->client = client;
++
++	s->xvclk = devm_v4l2_sensor_clk_get(dev, "xvclk");
++	if (IS_ERR(s->xvclk))
++		return dev_err_probe(dev, PTR_ERR(s->xvclk),
++				     "failed to get xvclk\n");
++
++	s->reset_gpio = devm_gpiod_get_optional(dev, "reset",
++						GPIOD_OUT_HIGH);
++	if (IS_ERR(s->reset_gpio))
++		return dev_err_probe(dev, PTR_ERR(s->reset_gpio),
++				     "failed to get reset gpio\n");
++	if (!s->reset_gpio)
++		return dev_err_probe(dev, -EINVAL, "missing reset gpio\n");
++
++	s->pwdn_gpio = devm_gpiod_get_optional(dev, "powerdown",
++					       GPIOD_OUT_HIGH);
++	if (IS_ERR(s->pwdn_gpio))
++		return dev_err_probe(dev, PTR_ERR(s->pwdn_gpio),
++				     "failed to get powerdown gpio\n");
++	if (!s->pwdn_gpio)
++		return dev_err_probe(dev, -EINVAL, "missing powerdown gpio\n");
++
++	s->avdd = devm_regulator_get(dev, "avdd");
++	if (IS_ERR(s->avdd))
++		return dev_err_probe(dev, PTR_ERR(s->avdd),
++				     "failed to get avdd regulator\n");
++
++	ret = gc5035_parse_endpoint(s);
++	if (ret)
++		return ret;
++
++	mutex_init(&s->lock);
++
++	ret = gc5035_init_controls(s);
++	if (ret) {
++		v4l2_ctrl_handler_free(&s->ctrl_handler);
++		return ret;
++	}
++
++	ret = gc5035_power_on(s);
++	if (ret)
++		goto err_free_lock;
++	ret = gc5035_check_id(s);
++	gc5035_power_off(s);
++	if (ret) {
++		ret = dev_err_probe(dev, ret, "sensor ID check failed\n");
++		goto err_free_lock;
++	}
++
++
++	sd = &s->sd;
++	v4l2_i2c_subdev_init(sd, client, &gc5035_subdev_ops);
++	sd->internal_ops = &gc5035_internal_ops;
++	sd->ctrl_handler = &s->ctrl_handler;
++	sd->flags |= V4L2_SUBDEV_FL_HAS_DEVNODE;
++	s->pad.flags = MEDIA_PAD_FL_SOURCE;
++	sd->entity.function = MEDIA_ENT_F_CAM_SENSOR;
++	ret = media_entity_pads_init(&sd->entity, 1, &s->pad);
++	if (ret)
++		goto err_free_lock;
++
++	ret = v4l2_subdev_init_finalize(sd);
++	if (ret)
++		goto err_clean_entity;
++
++	ret = v4l2_async_register_subdev_sensor(sd);
++	if (ret) {
++		dev_err_probe(dev, ret, "failed to register subdev\n");
++		goto err_subdev_cleanup;
++	}
++
++	dev_info(dev, "GC5035 %ux%u 2-lane sensor ready\n",
++		 GC5035_WIDTH, GC5035_HEIGHT);
++	return 0;
++
++err_subdev_cleanup:
++	v4l2_subdev_cleanup(sd);
++err_clean_entity:
++	media_entity_cleanup(&sd->entity);
++err_free_lock:
++	v4l2_ctrl_handler_free(&s->ctrl_handler);
++	mutex_destroy(&s->lock);
++	return ret;
++}
++
++static void gc5035_remove(struct i2c_client *client)
++{
++	struct v4l2_subdev *sd = i2c_get_clientdata(client);
++	struct gc5035 *s = to_gc5035(sd);
++
++	v4l2_async_unregister_subdev(sd);
++	v4l2_subdev_cleanup(sd);
++	media_entity_cleanup(&sd->entity);
++	v4l2_ctrl_handler_free(&s->ctrl_handler);
++	mutex_destroy(&s->lock);
++}
++
++static const struct of_device_id gc5035_of_match[] = {
++	{ .compatible = "galaxycore,gc5035" },
++	{}
++};
++MODULE_DEVICE_TABLE(of, gc5035_of_match);
++
++static const struct i2c_device_id gc5035_id[] = {
++	{ "gc5035", 0 },
++	{}
++};
++MODULE_DEVICE_TABLE(i2c, gc5035_id);
++
++static struct i2c_driver gc5035_driver = {
++	.driver = {
++		.name = "gc5035",
++		.of_match_table = gc5035_of_match,
++	},
++	.probe = gc5035_probe,
++	.remove = gc5035_remove,
++	.id_table = gc5035_id,
++};
++
++module_i2c_driver(gc5035_driver);
++
++MODULE_DESCRIPTION("GalaxyCore GC5035 camera sensor driver");
++MODULE_LICENSE("GPL");
+--- a/drivers/media/i2c/Kconfig
++++ b/drivers/media/i2c/Kconfig
+@@ -110,6 +110,18 @@
+ 	  To compile this driver as a module, choose M here: the
+ 	  module will be called gc2145.
+ 
++config VIDEO_GC5035
++	tristate "GalaxyCore GC5035 sensor support"
++	depends on OF && I2C
++	select MEDIA_CONTROLLER
++	select VIDEO_V4L2_SUBDEV_API
++	help
++	  This is a V4L2 sensor driver for the GalaxyCore GC5035 5 Mpixel
++	  camera sensor.
++
++	  To compile this driver as a module, choose M here: the
++	  module will be called gc5035.
++
+ config VIDEO_HI556
+ 	tristate "Hynix Hi-556 sensor support"
+ 	help
+--- a/drivers/media/i2c/Makefile
++++ b/drivers/media/i2c/Makefile
+@@ -42,6 +42,7 @@
+ obj-$(CONFIG_VIDEO_GC05A2) += gc05a2.o
+ obj-$(CONFIG_VIDEO_GC08A3) += gc08a3.o
+ obj-$(CONFIG_VIDEO_GC2145) += gc2145.o
++obj-$(CONFIG_VIDEO_GC5035) += gc5035.o
+ obj-$(CONFIG_VIDEO_HI556) += hi556.o
+ obj-$(CONFIG_VIDEO_HI846) += hi846.o
+ obj-$(CONFIG_VIDEO_HI847) += hi847.o

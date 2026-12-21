@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+    Copyright (C) 2026 The LineageOS Project
+
+    Licensed under the Apache License, Version 2.0 (the "License");
+    you may not use this file except in compliance with the License.
+    You may obtain a copy of the License at
+
+         http://www.apache.org/licenses/LICENSE-2.0
+
+    Unless required by applicable law or agreed to in writing, software
+    distributed under the License is distributed on an "AS IS" BASIS,
+    WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+    See the License for the specific language governing permissions and
+    limitations under the License.
+-->
+
+<!--
+    Device-specific framework compatibility matrix (installed as
+    /system/etc/vintf/compatibility_matrix.device.xml by
+    hardware/interfaces/compatibility_matrices).  The Rockchip RKNN AIDL HAL
+    (hardware/rockchip/rknn, VINTF fragment android.hardware.rknn-service.rockchip.xml)
+    is a device-specific HAL and is not part of the platform framework
+    compatibility matrices, so it has to be declared here for check_vintf.
+-->
+<compatibility-matrix version="1.0" type="framework">
+    <hal format="aidl" optional="true">
+        <name>rockchip.rknn</name>
+        <version>1</version>
+        <interface>
+            <name>IRknn</name>
+            <instance>default</instance>
+        </interface>
+    </hal>
+</compatibility-matrix>

@@ -1,0 +1,56 @@
+//
+// Copyright (C) 2026 The LineageOS Project
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//      http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+//
+
+package {
+    default_applicable_licenses: ["hardware_rockchip_power_license"],
+}
+
+license {
+    name: "hardware_rockchip_power_license",
+    visibility: [":__subpackages__"],
+    license_kinds: [
+        "SPDX-license-identifier-Apache-2.0",
+    ],
+    license_text: ["LICENSE"],
+}
+
+// The power HAL of the Rockchip SoCs: the modes and boosts of the framework
+// become limits on the CPU and GPU frequencies the kernel exposes through
+// cpufreq and devfreq.  It runs as root to write the sysfs limits.
+cc_binary {
+    name: "android.hardware.power-service.rockchip",
+    relative_install_path: "hw",
+    vendor: true,
+
+    defaults: ["android.hardware.power-ndk_shared"],
+    shared_libs: [
+        "android.hardware.common-V2-ndk",
+        "android.hardware.common.fmq-V1-ndk",
+        "libbase",
+        "libbinder_ndk",
+        "libcutils",
+        "liblog",
+    ],
+    srcs: [
+        "main.cpp",
+        "Platform.cpp",
+        "Power.cpp",
+    ],
+    cflags: ["-Wall", "-Werror"],
+
+    init_rc: ["android.hardware.power-service.rockchip.rc"],
+    vintf_fragments: ["android.hardware.power-service.rockchip.xml"],
+}

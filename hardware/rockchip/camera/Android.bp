@@ -1,0 +1,154 @@
+//
+// Copyright (C) 2026 The LineageOS Project
+//
+// SPDX-License-Identifier: Apache-2.0
+//
+
+// Bring-up helper for the RK3588 camera raw capture path (captures a frame
+// from a V4L2 video node).
+cc_binary {
+    name: "rkcam-snap",
+    srcs: ["tools/rkcam_snap.c"],
+    cflags: ["-Wall", "-Werror"],
+    vendor_available: true,
+}
+
+cc_binary {
+    name: "cam-i2c",
+    srcs: ["tools/cam_i2c.c"],
+    cflags: ["-Wall", "-Werror"],
+    vendor_available: true,
+}
+
+// The tuning of the camera pipeline from the command line (the GUI of the
+// host drives it over adb).
+cc_binary {
+    name: "rkcam-tune",
+    srcs: ["tools/rkcam_tune.cpp"],
+    cflags: ["-Wall", "-Werror"],
+    vendor_available: true,
+    static_libs: ["librkcam_iq"],
+    shared_libs: [
+        "libbase",
+        "libcutils",
+        "liblog",
+    ],
+}
+
+// What the camera pipeline runs with: the sensor calibration and the tuning
+// parameters, their defaults and the IQ file they come from.  Linked into
+// the HAL and the tuning tool.
+cc_library_static {
+    name: "librkcam_iq",
+    srcs: [
+        "aidl/CameraIq.cpp",
+        "aidl/CameraTuning.cpp",
+        "aidl/CameraTuningDefaults.cpp",
+        "aidl/SensorProfile.cpp",
+    ],
+    cflags: ["-Wall", "-Werror"],
+    local_include_dirs: ["aidl"],
+    export_include_dirs: ["aidl"],
+    vendor_available: true,
+    shared_libs: [
+        "libbase",
+        "libcutils",
+        "liblog",
+    ],
+}
+
+// The camera pipeline of the vendor ISP drivers: media graph, formats and
+// frames from an ISP without 3A (tools/rkisp_probe.c).
+cc_binary {
+    name: "rkisp-probe",
+    srcs: ["tools/rkisp_probe.c"],
+    cflags: ["-Wall", "-Werror"],
+    vendor_available: true,
+}
+
+// The per-frame work of the camera pipeline on a captured raw frame, timed
+// stage by stage (tools/rkcam_bench.cpp).
+cc_binary {
+    name: "rkcam-bench",
+    srcs: [
+        "aidl/ImageOutput.cpp",
+        "aidl/ImageProcessor.cpp",
+        "aidl/RawPipeline.cpp",
+        "aidl/ThreadPool.cpp",
+        "tools/rkcam_bench.cpp",
+    ],
+    cflags: ["-Wall", "-Werror", "-DLOG_TAG=\"camera-rockchip\""],
+    vendor_available: true,
+    static_libs: ["librkcam_iq"],
+    shared_libs: [
+        "libbase",
+        "libcutils",
+        "libjpeg",
+        "liblog",
+    ],
+}
+
+// AIDL camera provider HAL of the Rockchip boards: two raw V4L2 cameras
+// (OV8858 back with a GPIO flash LED, GC5035 front) exposed through
+// ICameraProvider/internal/0.  The frames go through a software ISP (the
+// board has no camera ISP driver): statistics, AE and AWB, a temporal noise
+// filter, demosaic and scaling with the stock colour matrices of the sensor,
+// from the camera's IQ file (CameraIq.h); JPEG for still captures.
+cc_binary {
+    name: "android.hardware.camera.provider-service.rockchip",
+    relative_install_path: "hw",
+    vendor: true,
+
+    srcs: [
+        "aidl/BufferCache.cpp",
+        "aidl/CameraDevice.cpp",
+        "aidl/CameraDeviceSession.cpp",
+        "aidl/CameraMetadataBuilder.cpp",
+        "aidl/CameraProvider.cpp",
+        "aidl/CameraV4l2.cpp",
+        "aidl/FlashController.cpp",
+        "aidl/ImageOutput.cpp",
+        "aidl/ImageProcessor.cpp",
+        "aidl/IspCapture.cpp",
+        "aidl/IspPipeline.cpp",
+        "aidl/RawPipeline.cpp",
+        "aidl/SensorExposureV4l2.cpp",
+        "aidl/ThreadPool.cpp",
+        "aidl/main.cpp",
+    ],
+    cflags: [
+        "-Wall",
+        "-Werror",
+        "-DLOG_TAG=\"camera-rockchip\"",
+    ],
+
+    shared_libs: [
+        "android.hardware.camera.common-V1-ndk",
+        "android.hardware.camera.device-V4-ndk",
+        "android.hardware.camera.metadata-V3-ndk",
+        "android.hardware.camera.provider-V4-ndk",
+        "android.hardware.common-V2-ndk",
+        "android.hardware.common.fmq-V1-ndk",
+        "android.hardware.graphics.common-V7-ndk",
+        "libbase",
+        "libbinder_ndk",
+        "libcamera_metadata",
+        "libcutils",
+        "libjpeg",
+        "liblog",
+        "libsync",
+        "libui",
+        "libutils",
+    ],
+    static_libs: [
+        // Statically: the vendor image on the board has no libyuv.so, and a
+        // test HAL is bind-mounted without one.
+        "libyuv_static",
+        "android.hardware.camera.common-helper",
+        "libaidlcommonsupport",
+        "librkcam_iq",
+    ],
+
+    init_rc: ["aidl/android.hardware.camera.provider-service.rockchip.rc"],
+    vintf_fragments: ["aidl/android.hardware.camera.provider-service.rockchip.xml"],
+}

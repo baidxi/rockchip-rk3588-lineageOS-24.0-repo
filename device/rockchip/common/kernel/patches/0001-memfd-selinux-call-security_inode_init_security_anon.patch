@@ -1,0 +1,175 @@
+# Backport of upstream 094e94d13b60 ("memfd,selinux: call
+# security_inode_init_security_anon()", Linux 6.19) onto 6.18. Android 17's
+# libcutils only uses memfd when the kernel exposes the memfd_class policy
+# capability, and mainline has no /dev/ashmem, so system_server dies at start
+# ("Failed to create ashmem") without it.
+#
+# Adapted to 6.18: QSTR() does not exist yet (QSTR_LEN), and the exec hook
+# still uses the cred_security_struct names. Applied by hand in
+# kernel/linux-6.18.67; `patch -p1` in the kernel tree re-applies it.
+--- a/include/linux/memfd.h
++++ b/include/linux/memfd.h
+@@ -13,6 +13,8 @@
+ 	return 0;
+ }
+ 
++#define MEMFD_ANON_NAME "[memfd]"
++
+ #ifdef CONFIG_MEMFD_CREATE
+ extern long memfd_fcntl(struct file *file, unsigned int cmd, unsigned int arg);
+ struct folio *memfd_alloc_folio(struct file *memfd, pgoff_t idx);
+--- a/mm/memfd.c
++++ b/mm/memfd.c
+@@ -468,6 +468,8 @@
+ {
+ 	unsigned int *file_seals;
+ 	struct file *file;
++	struct inode *inode;
++	int err = 0;
+ 
+ 	if (flags & MFD_HUGETLB) {
+ 		file = hugetlb_file_setup(name, 0, VM_NORESERVE,
+@@ -479,14 +481,22 @@
+ 	}
+ 	if (IS_ERR(file))
+ 		return file;
++
++	inode = file_inode(file);
++	err = security_inode_init_security_anon(inode,
++			&QSTR_LEN(MEMFD_ANON_NAME, sizeof(MEMFD_ANON_NAME) - 1), NULL);
++	if (err) {
++		fput(file);
++		file = ERR_PTR(err);
++		return file;
++	}
++
+ 	file->f_mode |= FMODE_LSEEK | FMODE_PREAD | FMODE_PWRITE;
+ 	/* a regular file like any other: POSIX.1-2008/SUSv4 Section XSI 2.9.7 */
+ 	file->f_mode |= FMODE_ATOMIC_POS;
+ 	file->f_flags |= O_LARGEFILE;
+ 
+ 	if (flags & MFD_NOEXEC_SEAL) {
+-		struct inode *inode = file_inode(file);
+-
+ 		inode->i_mode &= ~0111;
+ 		file_seals = memfd_file_seals_ptr(file);
+ 		if (file_seals) {
+--- a/security/selinux/hooks.c
++++ b/security/selinux/hooks.c
+@@ -93,6 +93,7 @@
+ #include <linux/fanotify.h>
+ #include <linux/io_uring/cmd.h>
+ #include <uapi/linux/lsm.h>
++#include <linux/memfd.h>
+ 
+ #include "avc.h"
+ #include "objsec.h"
+@@ -2355,6 +2356,10 @@
+ 	new_crsec = selinux_cred(bprm->cred);
+ 	isec = inode_security(inode);
+ 
++	if (WARN_ON(isec->sclass != SECCLASS_FILE &&
++		    isec->sclass != SECCLASS_MEMFD_FILE))
++		return -EACCES;
++
+ 	/* Default to the current task SID. */
+ 	new_crsec->sid = old_crsec->sid;
+ 	new_crsec->osid = old_crsec->sid;
+@@ -2407,8 +2412,8 @@
+ 	ad.u.file = bprm->file;
+ 
+ 	if (new_crsec->sid == old_crsec->sid) {
+-		rc = avc_has_perm(old_crsec->sid, isec->sid,
+-				  SECCLASS_FILE, FILE__EXECUTE_NO_TRANS, &ad);
++		rc = avc_has_perm(old_crsec->sid, isec->sid, isec->sclass,
++				  FILE__EXECUTE_NO_TRANS, &ad);
+ 		if (rc)
+ 			return rc;
+ 	} else {
+@@ -2418,8 +2423,8 @@
+ 		if (rc)
+ 			return rc;
+ 
+-		rc = avc_has_perm(new_crsec->sid, isec->sid,
+-				  SECCLASS_FILE, FILE__ENTRYPOINT, &ad);
++		rc = avc_has_perm(new_crsec->sid, isec->sid, isec->sclass,
++				  FILE__ENTRYPOINT, &ad);
+ 		if (rc)
+ 			return rc;
+ 
+@@ -3015,10 +3020,18 @@
+ 	struct common_audit_data ad;
+ 	struct inode_security_struct *isec;
+ 	int rc;
++	bool is_memfd = false;
+ 
+ 	if (unlikely(!selinux_initialized()))
+ 		return 0;
+ 
++	if (name != NULL && name->name != NULL &&
++	    !strcmp(name->name, MEMFD_ANON_NAME)) {
++		if (!selinux_policycap_memfd_class())
++			return 0;
++		is_memfd = true;
++	}
++
+ 	isec = selinux_inode(inode);
+ 
+ 	/*
+@@ -3038,7 +3051,10 @@
+ 		isec->sclass = context_isec->sclass;
+ 		isec->sid = context_isec->sid;
+ 	} else {
+-		isec->sclass = SECCLASS_ANON_INODE;
++		if (is_memfd)
++			isec->sclass = SECCLASS_MEMFD_FILE;
++		else
++			isec->sclass = SECCLASS_ANON_INODE;
+ 		rc = security_transition_sid(
+ 			sid, sid,
+ 			isec->sclass, name, &isec->sid);
+--- a/security/selinux/include/classmap.h
++++ b/security/selinux/include/classmap.h
+@@ -179,6 +179,8 @@
+ 	{ "anon_inode", { COMMON_FILE_PERMS, NULL } },
+ 	{ "io_uring", { "override_creds", "sqpoll", "cmd", "allowed", NULL } },
+ 	{ "user_namespace", { "create", NULL } },
++	{ "memfd_file",
++	  { COMMON_FILE_PERMS, "execute_no_trans", "entrypoint", NULL } },
+ 	/* last one */ { NULL, {} }
+ };
+ 
+--- a/security/selinux/include/policycap.h
++++ b/security/selinux/include/policycap.h
+@@ -18,6 +18,7 @@
+ 	POLICYDB_CAP_NETIF_WILDCARD,
+ 	POLICYDB_CAP_GENFS_SECLABEL_WILDCARD,
+ 	POLICYDB_CAP_FUNCTIONFS_SECLABEL,
++	POLICYDB_CAP_MEMFD_CLASS,
+ 	__POLICYDB_CAP_MAX
+ };
+ #define POLICYDB_CAP_MAX (__POLICYDB_CAP_MAX - 1)
+--- a/security/selinux/include/policycap_names.h
++++ b/security/selinux/include/policycap_names.h
+@@ -21,6 +21,7 @@
+ 	"netif_wildcard",
+ 	"genfs_seclabel_wildcard",
+ 	"functionfs_seclabel",
++	"memfd_class",
+ };
+ /* clang-format on */
+ 
+--- a/security/selinux/include/security.h
++++ b/security/selinux/include/security.h
+@@ -209,6 +209,11 @@
+ 		selinux_state.policycap[POLICYDB_CAP_FUNCTIONFS_SECLABEL]);
+ }
+ 
++static inline bool selinux_policycap_memfd_class(void)
++{
++	return READ_ONCE(selinux_state.policycap[POLICYDB_CAP_MEMFD_CLASS]);
++}
++
+ struct selinux_policy_convert_data;
+ 
+ struct selinux_load_state {

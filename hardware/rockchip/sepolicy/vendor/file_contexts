@@ -1,0 +1,63 @@
+# The Rockchip HAL services under hardware/rockchip/, run by init.
+
+# The AIDL audio HALs (hardware/rockchip/audio), run as audioserver like the
+# APEX ones they replace.
+/(vendor|system/vendor)/bin/hw/android\.hardware\.audio\.service-aidl\.rockchip u:object_r:hal_audio_default_exec:s0
+/(vendor|system/vendor)/bin/hw/android\.hardware\.audio\.effect\.service-aidl\.rockchip u:object_r:hal_audio_default_exec:s0
+/(vendor|system/vendor)/bin/hw/android\.hardware\.usb\.gadget-service\.rockchip u:object_r:hal_usb_gadget_default_exec:s0
+/(vendor|system/vendor)/bin/hw/android\.hardware\.usb-service\.rockchip u:object_r:hal_usb_default_exec:s0
+/(vendor|system/vendor)/bin/hw/android\.hardware\.power-service\.rockchip u:object_r:hal_power_default_exec:s0
+/(vendor|system/vendor)/bin/hw/android\.hardware\.health-service\.rockchip u:object_r:hal_health_default_exec:s0
+/(vendor|system/vendor)/bin/hw/android\.hardware\.lights-service\.rockchip u:object_r:hal_light_default_exec:s0
+# The Rockchip sensors HALs (hardware/rockchip/sensors), reading the MPU6500 and
+# MMA7660 IIO devices through sysfs.
+/(vendor|system/vendor)/bin/hw/android\.hardware\.sensors-service\.rockchip u:object_r:hal_sensors_default_exec:s0
+/(vendor|system/vendor)/bin/hw/android\.hardware\.sensors@2\.1-service\.rockchip u:object_r:hal_sensors_default_exec:s0
+/(vendor|system/vendor)/bin/hw/android\.hardware\.media\.c2-service\.rockchip u:object_r:hal_codec2_rockchip_exec:s0
+# The AIDL camera provider HAL (hardware/rockchip/camera) driving the two
+# rk-vicap raw capture nodes and the camera flash LED.
+/(vendor|system/vendor)/bin/hw/android\.hardware\.camera\.provider-service\.rockchip u:object_r:hal_camera_default_exec:s0
+# The AIDL WiFi HAL (hardware/rockchip/wifi) on top of the legacy HAL and the
+# AIDL Bluetooth HCI HAL (hardware/rockchip/bluetooth) driving the AP6275P
+# controller through hci0 and /dev/rfkill.
+/(vendor|system/vendor)/bin/hw/android\.hardware\.wifi-service\.rockchip u:object_r:hal_wifi_default_exec:s0
+/(vendor|system/vendor)/bin/hw/android\.hardware\.bluetooth-service\.rockchip u:object_r:hal_bluetooth_default_exec:s0
+# The AIDL RKNN HAL (hardware/rockchip/rknn) on the mainline rknpu driver.
+/(vendor|system/vendor)/bin/hw/android\.hardware\.rknn-service\.rockchip u:object_r:hal_rknn_default_exec:s0
+
+# AOSP's software keymint, which the product uses until the OP-TEE one exists;
+# the generic keymint label above it in the plat file only matches its own name.
+/(vendor|system/vendor)/bin/hw/android\.hardware\.security\.keymint-service\.nonsecure u:object_r:hal_keymint_default_exec:s0
+
+# Graphics: AOSP's minigbm allocator and mapper and the Rockchip HWC3 service
+# on top of drm_hwcomposer. The EGL loader and libui load Mesa's libraries and
+# the mapper into system processes, hence same_process_hal_file.
+/(vendor|system/vendor)/bin/hw/android\.hardware\.graphics\.allocator-service\.minigbm u:object_r:hal_graphics_allocator_default_exec:s0
+/(vendor|system/vendor)/bin/hw/android\.hardware\.composer\.hwc3-service\.rockchip u:object_r:hal_graphics_composer_default_exec:s0
+/(vendor|system/vendor)/lib(64)?/hw/mapper\.minigbm\.so u:object_r:same_process_hal_file:s0
+/(vendor|system/vendor)/lib(64)?/libminigbm_gralloc[^/]*\.so u:object_r:same_process_hal_file:s0
+/(vendor|system/vendor)/lib(64)?/libgallium_dri\.so u:object_r:same_process_hal_file:s0
+# dlopen()ed by Mesa's EGL library (libEGL_mesa.so) wherever that is loaded.
+/(vendor|system/vendor)/lib(64)?/librockchip_grallocinfo\.so u:object_r:same_process_hal_file:s0
+# Loaded by the above in surfaceflinger's namespace.
+/(vendor|system/vendor)/lib(64)?/libdrm\.so u:object_r:same_process_hal_file:s0
+
+# The GPU render node of panthor and the display card of rockchip-drm; the
+# generic device type may not be opened.
+/dev/dri/renderD[0-9]+ u:object_r:gpu_device:s0
+/dev/dri/card[0-9]+ u:object_r:rockchip_drm_device:s0
+
+# The media controller of the video decoder (rkvdec); the decoder node itself
+# keeps the video_device label of the platform.
+/dev/media[0-9]+ u:object_r:rockchip_media_device:s0
+
+# The kernel modules of the vendor image (the video decoder and encoder),
+# which init loads at boot (the board's init.kernel-modules.rc).
+/(vendor|system/vendor)/lib/modules(/.*)? u:object_r:vendor_kernel_modules:s0
+
+# rfkill control node used by the Bluetooth HAL to power the AP6275P on and
+# off; the platform leaves it with the generic device label.
+/dev/rfkill u:object_r:rfkill_device:s0
+# Serial fallback of the Bluetooth HAL (uart9 is owned by serdev, so the node
+# normally does not exist, but keep it labeled if it ever is created).
+/dev/ttyS9 u:object_r:hci_attach_dev:s0

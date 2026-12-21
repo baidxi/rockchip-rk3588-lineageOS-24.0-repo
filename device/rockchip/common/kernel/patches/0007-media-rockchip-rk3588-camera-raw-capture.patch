@@ -1,0 +1,2006 @@
+From: LineageOS Rockchip port
+Subject: [PATCH] media: rockchip: add minimal RK3588 MIPI CSI-2 + VICAP raw capture
+
+Mainline 6.18 has neither the RK3588 MIPI CSI-2 host receiver (Synopsys
+DWC CSI-2 RX) nor the VICAP (rkcif) capture engine, so a mainline kernel
+cannot capture camera frames on this SoC even though the CSI D-PHY and the
+OV8858/GC5035 sensor drivers exist.
+
+Add a small, self-contained raw capture path:
+
+  * rk_csi2.c   - platform driver / V4L2 subdevice for one CSI-2 host
+                  (rockchip,rk3588-mipi-csi2), fed by a generic D-PHY
+                  via phys/phy-names = "dphy"; starts the sensor through
+                  the v4l2-async subdev graph.
+  * rk_vicap.c  - V4L2 video driver using the VICAP DMA engine
+                  (rockchip,rk3588-vicap).  The device tree lists the CSI
+                  host indices in rockchip,csi-index and the driver
+                  creates one video node (vb2 queue + async connection)
+                  per entry, sharing the VICAP clocks, resets, power and
+                  IRQ.  Each stream writes uncompacted RAW10 (16-bit per
+                  pixel) with ping-pong frame addresses into
+                  vb2-dma-contig buffers.
+  * rk_cam.h    - shared register definitions.  The VICAP has one
+                  0x100-byte register block per CSI host at
+                  0x100 + host * 0x100, so host 3 (mipi3-csi2) lives at
+                  0x400..0x4bc.
+
+Only the raw path is implemented: one sensor per CSI host, one virtual
+channel, no ISP/scale/crop/readback/HDR.  The VICAP (and its IOMMU) is
+powered up once for the first streaming user; the VICAP resets are
+pulsed before pm_runtime_resume_and_get() so the IOMMU paging setup is
+not wiped.
+
+The video node is also where the sensor is driven from: it passes the
+sensor's V4L2 controls on (exposure, gain, blanking) and takes a format
+request as the sensor mode to select (the sensor picks its closest
+mode).  The queue allows cache hints, so user space can ask for
+buffers it can read through the CPU cache (the DMA of the SoC is not
+coherent, which makes the default mapping slow to read).
+---
+--- a/drivers/media/platform/rockchip/Kconfig
++++ b/drivers/media/platform/rockchip/Kconfig
+@@ -2,6 +2,7 @@
+ 
+ comment "Rockchip media platform drivers"
+ 
++source "drivers/media/platform/rockchip/cam/Kconfig"
+ source "drivers/media/platform/rockchip/rga/Kconfig"
+ source "drivers/media/platform/rockchip/rkisp1/Kconfig"
+ source "drivers/media/platform/rockchip/rkvdec/Kconfig"
+--- a/drivers/media/platform/rockchip/Makefile
++++ b/drivers/media/platform/rockchip/Makefile
+@@ -1,4 +1,5 @@
+ # SPDX-License-Identifier: GPL-2.0-only
++obj-y += cam/
+ obj-y += rga/
+ obj-y += rkisp1/
+ obj-y += rkvdec/
+--- /dev/null
++++ b/drivers/media/platform/rockchip/cam/Kconfig
+@@ -0,0 +1,17 @@
++# SPDX-License-Identifier: GPL-2.0-only
++config VIDEO_ROCKCHIP_CAM
++	tristate "Rockchip RK3588 camera capture (MIPI CSI-2 + VICAP)"
++	depends on ARCH_ROCKCHIP || COMPILE_TEST
++	depends on OF && VIDEO_DEV && MEDIA_CONTROLLER && V4L2_FWNODE
++	select VIDEOBUF2_CORE
++	select VIDEOBUF2_DMA_CONTIG
++	help
++	  Minimal camera capture drivers for the Rockchip RK3588: the MIPI
++	  CSI-2 host receiver (Synopsys DWC CSI-2 RX) as a V4L2 subdevice and
++	  the VICAP (rkcif) MIPI CSI channel as a V4L2 video capture device
++	  writing uncompacted RAW Bayer frames to memory.
++
++	  This is a bring-up driver for the raw capture path: one sensor per
++	  CSI host, a single virtual channel and the uncompacted RAW10 output
++	  format.  The VICAP driver creates one video node for every CSI host
++	  listed in rockchip,csi-index.
+--- /dev/null
++++ b/drivers/media/platform/rockchip/cam/Makefile
+@@ -0,0 +1,3 @@
++# SPDX-License-Identifier: GPL-2.0-only
++rockchip-cam-objs := rk_csi2.o rk_vicap.o
++obj-$(CONFIG_VIDEO_ROCKCHIP_CAM) += rockchip-cam.o
+--- /dev/null
++++ b/drivers/media/platform/rockchip/cam/rk_cam.h
+@@ -0,0 +1,156 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * Rockchip RK3588 camera capture (minimal raw capture path)
++ *
++ * Register definitions shared between the MIPI CSI-2 host receiver driver
++ * (rk_csi2.c), the VICAP capture driver (rk_vicap.c) and the ISP driver
++ * that takes its input from VICAP (../rkisp3).  The layout is the
++ * RK3588 one: the VICAP has four MIPI CSI virtual channels (IDs), each with
++ * its own control/stride/DMA address registers, and the CSI hosts are the
++ * Synopsys DWC MIPI CSI-2 RX controllers.
++ */
++
++#ifndef _RK_CAM_H
++#define _RK_CAM_H
++
++#include <linux/bits.h>
++#include <linux/types.h>
++
++struct device;
++
++/* ---------------------------------------------------------------------------
++ * VICAP (rkcif) MIPI CSI capture registers
++ *
++ * The VICAP has one 0x100-byte register block per MIPI CSI host, starting
++ * at 0x100: CSI host h uses base 0x100 + h * 0x100.  Inside a host block
++ * there are up to four capture streams (IDs 0..3), each with its own
++ * CTRL0/CTRL1, stride and DMA addresses; the INTEN/INTSTAT bits are
++ * indexed by that stream ID as well.
++ * -------------------------------------------------------------------------*/
++#define VICAP_CSI_HOST_BASE(h)		(0x100 + (h) * 0x100)
++#define VICAP_CSI_ID_CTRL0(h, n)	(VICAP_CSI_HOST_BASE(h) + 0x00 + (n) * 0x08)
++#define VICAP_CSI_ID_CTRL1(h, n)	(VICAP_CSI_HOST_BASE(h) + 0x04 + (n) * 0x08)
++#define VICAP_CSI_CTRL(h)		(VICAP_CSI_HOST_BASE(h) + 0x20)
++#define VICAP_CSI_FRM0_ADDR_Y(h, n)	(VICAP_CSI_HOST_BASE(h) + 0x24 + (n) * 0x14)
++#define VICAP_CSI_FRM1_ADDR_Y(h, n)	(VICAP_CSI_HOST_BASE(h) + 0x28 + (n) * 0x14)
++#define VICAP_CSI_FRM0_ADDR_UV(h, n)	(VICAP_CSI_HOST_BASE(h) + 0x2c + (n) * 0x14)
++#define VICAP_CSI_FRM1_ADDR_UV(h, n)	(VICAP_CSI_HOST_BASE(h) + 0x30 + (n) * 0x14)
++#define VICAP_CSI_VLW(h, n)		(VICAP_CSI_HOST_BASE(h) + 0x34 + (n) * 0x14)
++#define VICAP_CSI_INTEN(h)		(VICAP_CSI_HOST_BASE(h) + 0x74)
++#define VICAP_CSI_INTSTAT(h)		(VICAP_CSI_HOST_BASE(h) + 0x78)
++#define VICAP_CSI_LINE_INT_NUM_01(h)	(VICAP_CSI_HOST_BASE(h) + 0x7c)
++#define VICAP_CSI_LINE_INT_NUM_23(h)	(VICAP_CSI_HOST_BASE(h) + 0x80)
++#define VICAP_CSI_LINE_CNT_01(h)	(VICAP_CSI_HOST_BASE(h) + 0x84)
++#define VICAP_CSI_LINE_CNT_23(h)	(VICAP_CSI_HOST_BASE(h) + 0x88)
++#define VICAP_CSI_ID_CROP_START(h, n)	(VICAP_CSI_HOST_BASE(h) + 0x8c + (n) * 0x04)
++#define VICAP_CSI_FRAME_NUM_VC(h, n)	(VICAP_CSI_HOST_BASE(h) + 0x9c + (n) * 0x04)
++#define VICAP_CSI_EFFECT_CODE(h, n)	(VICAP_CSI_HOST_BASE(h) + 0xac + (n) * 0x04)
++
++/* VICAP_CSI_ID_CTRL0 */
++#define VICAP_CSI_CAPTURE_EN		BIT(0)
++#define VICAP_CSI_OUT_RAW8		(0 << 1)
++#define VICAP_CSI_OUT_RAW10		(1 << 1)
++#define VICAP_CSI_OUT_RAW12		(2 << 1)
++#define VICAP_CSI_OUT_YUV422		(4 << 1)
++#define VICAP_CSI_OUT_YUV420SP		(5 << 1)
++/* bit 4 is the (always set) crop enable of the CSI path */
++#define VICAP_CSI_CROP_EN		BIT(4)
++/* bits 6:5 select how RAW data is stored in memory */
++#define VICAP_CSI_OUT_RAW_COMPACT	(0 << 5)
++#define VICAP_CSI_OUT_RAW_UNCOMPACT	(1 << 5)
++#define VICAP_CSI_OUT_YUV_PACKET	(2 << 5)
++#define VICAP_CSI_VC(vc)		((vc) << 8)
++#define VICAP_CSI_DATATYPE(dt)		((dt) << 10)
++#define VICAP_CSI_HDR_NONE		(0 << 22)
++#define VICAP_CSI_ALIGN_LSB		(0 << 27)
++#define VICAP_CSI_ALIGN_MSB		BIT(27)
++#define VICAP_CSI_DMA_EN		BIT(28)
++
++/* VICAP_CSI_INTEN / VICAP_CSI_INTSTAT (per channel n = 0..3) */
++#define VICAP_CSI_INT_START(n)		(0x3 << ((n) * 2))
++#define VICAP_CSI_INT_FRM0_START(n)	BIT((n) * 2)
++#define VICAP_CSI_INT_FRM1_START(n)	BIT((n) * 2 + 1)
++#define VICAP_CSI_INT_END(n)		(0x3 << ((n) * 2 + 8))
++#define VICAP_CSI_INT_FRM0_END(n)	BIT((n) * 2 + 8)
++#define VICAP_CSI_INT_FRM1_END(n)	BIT((n) * 2 + 9)
++#define VICAP_CSI_INT_ERR		(0x1f << 16)
++#define VICAP_CSI_INT_ERR_V1		(0xf0f << 16)
++
++/* VICAP_CSI_CTRL */
++#define VICAP_CSI_CTRL_WATERLINE_25	(2 << 1)
++#define VICAP_CSI_CTRL_WATERLINE_EN	BIT(0)
++#define VICAP_CSI_CTRL_HURRY(v)		(((v) & 0x7) << 5)
++#define VICAP_CSI_CTRL_HURRY_EN		BIT(4)
++#define VICAP_CSI_CTRL_SEL_LVDS		BIT(8)
++#define VICAP_CSI_CTRL_PRESS(v)		(((v) & 0x7) << 13)
++#define VICAP_CSI_CTRL_PRESS_EN		BIT(12)
++
++/* MIPI CSI-2 data types */
++#define MIPI_CSI2_DT_RAW10		0x2b
++
++/* ---------------------------------------------------------------------------
++ * Synopsys DWC MIPI CSI-2 host receiver
++ * -------------------------------------------------------------------------*/
++#define CSI2_N_LANES			0x04
++#define CSI2_DPHY_SHUTDOWNZ		0x08
++#define CSI2_PHY_RSTZ			0x0c
++#define CSI2_RESETN			0x10
++#define CSI2_PHY_STATE			0x14
++#define CSI2_ERR1			0x20
++#define CSI2_ERR2			0x24
++#define CSI2_MSK1			0x28
++#define CSI2_MSK2			0x2c
++#define CSI2_CONTROL			0x40
++
++#define CSI2_CTRL_CPHY_EN(x)		((x) << 0)
++#define CSI2_CTRL_DSI_EN(x)		((x) << 4)
++#define CSI2_CTRL_DATATYPE_FS(x)	((x) << 8)
++#define CSI2_CTRL_DATATYPE_FE(x)	((x) << 14)
++#define CSI2_CTRL_DATATYPE_LS(x)	((x) << 20)
++#define CSI2_CTRL_DATATYPE_LE(x)		((x) << 26)
++
++#define VICAP_GLB_CTRL			0x000
++#define VICAP_GLB_CTRL_RESET_IDI		BIT(9)
++
++/* ---------------------------------------------------------------------------
++ * The "to ISP" channels of VICAP: three registers per ISP.  A CSI host's
++ * stream can be handed to an ISP instead of being written to memory ("the
++ * online path"): the host's channel then only captures into the VICAP FIFO
++ * and the ISP's to-ISP channel forwards it.  Channel 0 of a to-ISP register
++ * has its enable in bit 0 and the source (CSI host * 4 + virtual channel)
++ * in bits 7:3; the channels 1 and 2 of the HDR modes follow in the next
++ * bytes.
++ * -------------------------------------------------------------------------*/
++#define VICAP_TOISP_CTRL(isp)		(0x780 + (isp) * 0xc)
++#define VICAP_TOISP_SIZE(isp)		(VICAP_TOISP_CTRL(isp) + 4)
++#define VICAP_TOISP_CROP(isp)		(VICAP_TOISP_CTRL(isp) + 8)
++#define VICAP_TOISP_CH0_EN		BIT(0)
++#define VICAP_TOISP_CH0_SOURCE(id)	((id) << 3)
++
++/* The CSI-2 hosts' platform driver (rk_csi2.c); rk_vicap.c registers it
++ * with its own: the two make one module. */
++extern struct platform_driver rk_csi2_driver;
++
++/* The sensor the CSI-2 host subdevice is bound to, or NULL. */
++struct v4l2_subdev *rk_csi2_get_sensor(struct v4l2_subdev *csi2);
++
++/* ---------------------------------------------------------------------------
++ * VICAP as the input of an ISP: the ISP driver (rkisp3) asks VICAP for the
++ * online path of one CSI host through these.  |csi_index| is the CSI host
++ * the sensor is on, |isp_index| the ISP (0 or 1) its stream goes to, and
++ * the size is what the channel forwards (the sensor's frame).
++ * -------------------------------------------------------------------------*/
++struct rk_vicap;
++
++/* The VICAP the phandle names, with a reference taken for the caller
++ * (rk_vicap_put()), or an ERR_PTR(): -EPROBE_DEFER while it is not bound. */
++struct rk_vicap *rk_vicap_get(struct device *dev, const char *phandle);
++void rk_vicap_put(struct rk_vicap *cam);
++
++int rk_vicap_to_isp_enable(struct rk_vicap *cam, unsigned int csi_index,
++			   unsigned int isp_index, unsigned int width,
++			   unsigned int height);
++void rk_vicap_to_isp_disable(struct rk_vicap *cam, unsigned int csi_index,
++			     unsigned int isp_index);
++
++#endif /* _RK_CAM_H */
+--- /dev/null
++++ b/drivers/media/platform/rockchip/cam/rk_csi2.c
+@@ -0,0 +1,513 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Rockchip RK3588 MIPI CSI-2 host receiver (minimal raw capture path)
++ *
++ * The RK3588 MIPI CSI-2 RX host is a Synopsys DWC MIPI CSI-2 controller fed
++ * by one of the SoC MIPI D-PHYs (managed through the generic PHY framework by
++ * the rockchip,clk-out style CSI D-PHY driver).  This driver exposes it as a
++ * V4L2 subdevice with a sink pad connected to the camera sensor and a source
++ * pad connected to the VICAP capture driver (rk_vicap.c).
++ *
++ * Only what the raw (Bayer) capture path needs is implemented: a single
++ * sensor, D-PHY mode (2 lanes), and the VICAP data type on the receiver.
++ */
++
++#include <linux/clk.h>
++#include <linux/bitfield.h>
++#include <linux/delay.h>
++#include <linux/io.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/of_graph.h>
++#include <linux/platform_device.h>
++#include <linux/reset.h>
++
++#include <media/media-entity.h>
++#include <media/v4l2-async.h>
++#include <media/v4l2-device.h>
++#include <media/v4l2-event.h>
++#include <media/v4l2-fwnode.h>
++#include <media/v4l2-subdev.h>
++
++#include <linux/phy/phy.h>
++#include <linux/phy/phy-mipi-dphy.h>
++
++#include "rk_cam.h"
++
++#define RK_CSI2_DEFAULT_LINK_FREQ	360000000ULL
++
++struct rk_csi2 {
++	struct device *dev;
++	void __iomem *base;
++	struct clk_bulk_data *clks;
++	int num_clks;
++	struct reset_control_bulk_data rsts[2];
++	int num_rsts;
++	struct phy *dphy;
++	unsigned int lanes;
++	u64 link_freq;
++	int irq[2];
++
++	struct v4l2_subdev sd;
++	struct media_pad pads[2];
++	struct v4l2_mbus_framefmt fmt;
++	struct v4l2_async_notifier notifier;
++	struct v4l2_subdev *sensor_sd;
++	struct mutex lock;		/* protects streaming and the format */
++	bool streaming;
++};
++
++static inline struct rk_csi2 *sd_to_csi2(struct v4l2_subdev *sd)
++{
++	return container_of(sd, struct rk_csi2, sd);
++}
++
++static void rk_csi2_default_fmt(struct v4l2_mbus_framefmt *fmt)
++{
++	memset(fmt, 0, sizeof(*fmt));
++	fmt->code = MEDIA_BUS_FMT_SBGGR10_1X10;
++	fmt->width = 1632;
++	fmt->height = 1224;
++	fmt->field = V4L2_FIELD_NONE;
++	fmt->colorspace = V4L2_COLORSPACE_RAW;
++	fmt->ycbcr_enc = V4L2_YCBCR_ENC_DEFAULT;
++	fmt->quantization = V4L2_QUANTIZATION_DEFAULT;
++	fmt->xfer_func = V4L2_XFER_FUNC_DEFAULT;
++}
++
++/* ---------------------------------------------------------------------------
++ * Subdev ops
++ * -------------------------------------------------------------------------*/
++static int rk_csi2_s_stream(struct v4l2_subdev *sd, int enable)
++{
++	struct rk_csi2 *csi = sd_to_csi2(sd);
++	union phy_configure_opts opts = {};
++	struct v4l2_subdev *sensor;
++	int ret;
++
++	mutex_lock(&csi->lock);
++
++	if (csi->streaming == enable) {
++		ret = 0;
++		goto out;
++	}
++
++	sensor = csi->sensor_sd;
++	if (!sensor) {
++		dev_err(csi->dev, "no sensor bound\n");
++		ret = -ENODEV;
++		goto out;
++	}
++
++	if (enable) {
++		ret = clk_bulk_prepare_enable(csi->num_clks, csi->clks);
++		if (ret) {
++			dev_err(csi->dev, "failed to enable clocks: %d\n", ret);
++			goto out;
++		}
++
++		reset_control_bulk_assert(csi->num_rsts, csi->rsts);
++		udelay(5);
++		reset_control_bulk_deassert(csi->num_rsts, csi->rsts);
++
++		ret = phy_init(csi->dphy);
++		if (ret) {
++			dev_err(csi->dev, "failed to init dphy: %d\n", ret);
++			goto err_clk;
++		}
++		phy_set_mode(csi->dphy, PHY_MODE_MIPI_DPHY);
++		ret = phy_mipi_dphy_get_default_config_for_hsclk(csi->link_freq * 2,
++								 csi->lanes,
++								 &opts.mipi_dphy);
++		if (!ret)
++			ret = phy_configure(csi->dphy, &opts);
++		if (!ret)
++			ret = phy_power_on(csi->dphy);
++		if (ret) {
++			dev_err(csi->dev, "failed to start dphy: %d\n", ret);
++			goto err_phy_exit;
++		}
++
++		/* configure the DWC CSI-2 RX host for D-PHY, no DSI */
++		writel(csi->lanes - 1, csi->base + CSI2_N_LANES);
++		writel(CSI2_CTRL_CPHY_EN(0) | CSI2_CTRL_DSI_EN(0) |
++		       CSI2_CTRL_DATATYPE_FS(0x0) | CSI2_CTRL_DATATYPE_FE(0x1) |
++		       CSI2_CTRL_DATATYPE_LS(0x2) | CSI2_CTRL_DATATYPE_LE(0x3),
++		       csi->base + CSI2_CONTROL);
++		writel(0x0, csi->base + CSI2_MSK1);
++		writel(0xf000, csi->base + CSI2_MSK2);
++		writel(0x1, csi->base + CSI2_RESETN);
++
++		/* configure the DWC CSI-2 RX host for D-PHY, no DSI */
++		dev_dbg(csi->dev,
++			"host up: lanes=%u link=%llu N_LANES=%u CTRL=0x%x RESETN=0x%x PHY_STATE=0x%x\n",
++			csi->lanes, csi->link_freq,
++			readl(csi->base + CSI2_N_LANES),
++			readl(csi->base + CSI2_CONTROL),
++			readl(csi->base + CSI2_RESETN),
++			readl(csi->base + CSI2_PHY_STATE));
++
++		ret = v4l2_subdev_call(sensor, video, s_stream, 1);
++		if (ret && ret != -ENOIOCTLCMD) {
++			dev_err(csi->dev, "sensor stream on failed: %d\n", ret);
++			goto err_host;
++		}
++		if (ret == -ENOIOCTLCMD)
++			ret = 0;
++
++		csi->streaming = true;
++	} else {
++		dev_dbg(csi->dev, "host down: ERR1=0x%x ERR2=0x%x PHY_STATE=0x%x\n",
++			readl(csi->base + CSI2_ERR1),
++			readl(csi->base + CSI2_ERR2),
++			readl(csi->base + CSI2_PHY_STATE));
++		v4l2_subdev_call(sensor, video, s_stream, 0);
++		writel(0x0, csi->base + CSI2_RESETN);
++		writel(0xffffffff, csi->base + CSI2_MSK1);
++		writel(0xffffffff, csi->base + CSI2_MSK2);
++		phy_power_off(csi->dphy);
++		phy_exit(csi->dphy);
++		clk_bulk_disable_unprepare(csi->num_clks, csi->clks);
++		csi->streaming = false;
++		ret = 0;
++	}
++
++out:
++	mutex_unlock(&csi->lock);
++	return ret;
++
++err_host:
++	writel(0x0, csi->base + CSI2_RESETN);
++	phy_power_off(csi->dphy);
++err_phy_exit:
++	phy_exit(csi->dphy);
++err_clk:
++	clk_bulk_disable_unprepare(csi->num_clks, csi->clks);
++	mutex_unlock(&csi->lock);
++	return ret;
++}
++
++static int rk_csi2_enum_mbus_code(struct v4l2_subdev *sd,
++				  struct v4l2_subdev_state *state,
++				  struct v4l2_subdev_mbus_code_enum *code)
++{
++	if (code->index > 0)
++		return -EINVAL;
++
++	code->code = MEDIA_BUS_FMT_SBGGR10_1X10;
++	return 0;
++}
++
++static int rk_csi2_get_fmt(struct v4l2_subdev *sd,
++			   struct v4l2_subdev_state *state,
++			   struct v4l2_subdev_format *format)
++{
++	struct rk_csi2 *csi = sd_to_csi2(sd);
++
++	if (format->pad == 0) {
++		format->format = csi->fmt;
++		return 0;
++	}
++
++	/* source pad: ask the sensor for its current format */
++	if (csi->sensor_sd) {
++		struct v4l2_subdev_format sf = {
++			.pad = 0,
++			.which = format->which,
++		};
++		int ret = v4l2_subdev_call_state_active(csi->sensor_sd, pad,
++							 get_fmt, &sf);
++
++		if (!ret) {
++			format->format = sf.format;
++			csi->fmt = sf.format;
++			return 0;
++		}
++	}
++
++	format->format = csi->fmt;
++	return 0;
++}
++
++static int rk_csi2_set_fmt(struct v4l2_subdev *sd,
++			   struct v4l2_subdev_state *state,
++			   struct v4l2_subdev_format *format)
++{
++	struct rk_csi2 *csi = sd_to_csi2(sd);
++
++	/*
++	 * The host passes the sensor's pixels on as they are, so the sensor
++	 * decides the size: a request for a size reaches it, and it answers
++	 * with the mode closest to it.  A try format, or one while no sensor
++	 * is bound, gets what the host has.
++	 */
++	if (format->which == V4L2_SUBDEV_FORMAT_ACTIVE && csi->sensor_sd) {
++		struct v4l2_subdev_format sf = {
++			.pad = 0,
++			.which = V4L2_SUBDEV_FORMAT_ACTIVE,
++			.format = format->format,
++		};
++		int ret = v4l2_subdev_call_state_active(csi->sensor_sd, pad, set_fmt, &sf);
++
++		if (ret && ret != -ENOIOCTLCMD)
++			return ret;
++		if (!ret)
++			csi->fmt = sf.format;
++	}
++	format->format = csi->fmt;
++	return 0;
++}
++
++static const struct v4l2_subdev_pad_ops rk_csi2_pad_ops = {
++	.enum_mbus_code = rk_csi2_enum_mbus_code,
++	.get_fmt = rk_csi2_get_fmt,
++	.set_fmt = rk_csi2_set_fmt,
++};
++
++struct v4l2_subdev *rk_csi2_get_sensor(struct v4l2_subdev *csi2)
++{
++	return csi2 ? sd_to_csi2(csi2)->sensor_sd : NULL;
++}
++EXPORT_SYMBOL_GPL(rk_csi2_get_sensor);
++
++static const struct v4l2_subdev_video_ops rk_csi2_video_ops = {
++	.s_stream = rk_csi2_s_stream,
++};
++
++static const struct v4l2_subdev_ops rk_csi2_subdev_ops = {
++	.pad = &rk_csi2_pad_ops,
++	.video = &rk_csi2_video_ops,
++};
++
++/* ---------------------------------------------------------------------------
++ * Async matching of the sensor
++ * -------------------------------------------------------------------------*/
++static int rk_csi2_notify_bound(struct v4l2_async_notifier *notifier,
++				 struct v4l2_subdev *sd,
++				 struct v4l2_async_connection *asc)
++{
++	struct rk_csi2 *csi = container_of(notifier, struct rk_csi2, notifier);
++	int ret;
++
++	csi->sensor_sd = sd;
++
++	/* The sensor feeds the sink pad of the host. */
++	ret = media_create_pad_link(&sd->entity, 0, &csi->sd.entity, 0,
++				    MEDIA_LNK_FL_ENABLED);
++	if (ret)
++		return ret;
++
++	dev_info(csi->dev, "bound sensor %s\n", sd->name);
++	return 0;
++}
++
++static void rk_csi2_notify_unbind(struct v4l2_async_notifier *notifier,
++				  struct v4l2_subdev *sd,
++				  struct v4l2_async_connection *asc)
++{
++	struct rk_csi2 *csi = container_of(notifier, struct rk_csi2, notifier);
++
++	csi->sensor_sd = NULL;
++}
++
++static const struct v4l2_async_notifier_operations rk_csi2_notifier_ops = {
++	.bound = rk_csi2_notify_bound,
++	.unbind = rk_csi2_notify_unbind,
++};
++
++static int rk_csi2_parse_dt(struct rk_csi2 *csi)
++{
++	struct fwnode_handle *ep, *remote;
++	struct v4l2_fwnode_endpoint vep = {
++		.bus_type = V4L2_MBUS_CSI2_DPHY,
++	};
++	int ret;
++
++	ep = fwnode_graph_get_endpoint_by_id(dev_fwnode(csi->dev), 0, 0, 0);
++	if (!ep) {
++		dev_err(csi->dev, "no sink endpoint (port 0)\n");
++		return -ENODEV;
++	}
++
++	ret = v4l2_fwnode_endpoint_parse(ep, &vep);
++	if (ret) {
++		dev_err(csi->dev, "failed to parse endpoint: %d\n", ret);
++		goto err_put_ep;
++	}
++
++	csi->lanes = vep.bus.mipi_csi2.num_data_lanes;
++	if (!csi->lanes || csi->lanes > 4) {
++		dev_err(csi->dev, "invalid lane count %u\n", csi->lanes);
++		ret = -EINVAL;
++		goto err_put_ep;
++	}
++
++	/* the sensor endpoint describes the link frequency */
++	csi->link_freq = RK_CSI2_DEFAULT_LINK_FREQ;
++	remote = fwnode_graph_get_remote_endpoint(ep);
++	if (remote) {
++		u64 rate;
++
++		if (!fwnode_property_read_u64(remote, "link-frequencies", &rate) &&
++		    rate > 0)
++			csi->link_freq = rate;
++		fwnode_handle_put(remote);
++	}
++
++	v4l2_async_subdev_nf_init(&csi->notifier, &csi->sd);
++	csi->notifier.ops = &rk_csi2_notifier_ops;
++
++	if (IS_ERR(v4l2_async_nf_add_fwnode_remote(&csi->notifier, ep,
++						    struct v4l2_async_connection))) {
++		dev_err(csi->dev, "failed to add sensor connection\n");
++		ret = -ENOMEM;
++		goto err_nf_cleanup;
++	}
++
++	fwnode_handle_put(ep);
++	return 0;
++
++err_nf_cleanup:
++	v4l2_async_nf_cleanup(&csi->notifier);
++err_put_ep:
++	fwnode_handle_put(ep);
++	return ret;
++}
++
++static irqreturn_t rk_csi2_irq(int irq, void *data)
++{
++	struct rk_csi2 *csi = data;
++	int idx = (irq == csi->irq[1]) ? 1 : 0;
++	u32 val;
++
++	val = readl(csi->base + (idx ? CSI2_ERR2 : CSI2_ERR1));
++	if (val)
++		dev_warn_ratelimited(csi->dev, "ERR%d: 0x%08x\n", idx + 1, val);
++
++	return IRQ_HANDLED;
++}
++
++static int rk_csi2_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct rk_csi2 *csi;
++	int ret, i;
++
++	csi = devm_kzalloc(dev, sizeof(*csi), GFP_KERNEL);
++	if (!csi)
++		return -ENOMEM;
++
++	csi->dev = dev;
++	platform_set_drvdata(pdev, csi);
++
++	csi->base = devm_platform_ioremap_resource(pdev, 0);
++	if (IS_ERR(csi->base))
++		return dev_err_probe(dev, PTR_ERR(csi->base), "failed to map registers\n");
++
++	csi->num_clks = devm_clk_bulk_get_all(dev, &csi->clks);
++	if (csi->num_clks < 0)
++		return dev_err_probe(dev, csi->num_clks, "failed to get clocks\n");
++
++	csi->rsts[0].id = "csihost_p";
++	csi->rsts[1].id = "csihost_vicap";
++	ret = devm_reset_control_bulk_get_exclusive(dev, ARRAY_SIZE(csi->rsts),
++						    csi->rsts);
++	if (ret)
++		return dev_err_probe(dev, ret, "failed to get resets\n");
++	csi->num_rsts = ARRAY_SIZE(csi->rsts);
++
++	csi->dphy = devm_phy_get(dev, "dphy");
++	if (IS_ERR(csi->dphy))
++		return dev_err_probe(dev, PTR_ERR(csi->dphy), "failed to get dphy\n");
++
++	for (i = 0; i < 2; i++) {
++		csi->irq[i] = platform_get_irq(pdev, i);
++		if (csi->irq[i] < 0)
++			return dev_err_probe(dev, csi->irq[i], "failed to get irq %d\n", i);
++		ret = devm_request_irq(dev, csi->irq[i], rk_csi2_irq, 0,
++				       dev_name(dev), csi);
++		if (ret)
++			return dev_err_probe(dev, ret, "failed to request irq %d\n", i);
++	}
++
++	mutex_init(&csi->lock);
++	rk_csi2_default_fmt(&csi->fmt);
++
++	csi->sd.dev = dev;
++	csi->sd.flags |= V4L2_SUBDEV_FL_HAS_DEVNODE | V4L2_SUBDEV_FL_HAS_EVENTS;
++	v4l2_subdev_init(&csi->sd, &rk_csi2_subdev_ops);
++	snprintf(csi->sd.name, sizeof(csi->sd.name), "rk-csi2 %s", dev_name(dev));
++	csi->sd.owner = THIS_MODULE;
++	csi->sd.entity.function = MEDIA_ENT_F_VID_IF_BRIDGE;
++	csi->pads[0].flags = MEDIA_PAD_FL_SINK;
++	csi->pads[1].flags = MEDIA_PAD_FL_SOURCE;
++	ret = media_entity_pads_init(&csi->sd.entity, 2, csi->pads);
++	if (ret)
++		return dev_err_probe(dev, ret, "failed to init pads\n");
++
++	ret = v4l2_subdev_init_finalize(&csi->sd);
++	if (ret)
++		return dev_err_probe(dev, ret, "failed to finalize subdev\n");
++
++	ret = rk_csi2_parse_dt(csi);
++	if (ret)
++		goto err_subdev_cleanup;
++
++	ret = v4l2_async_nf_register(&csi->notifier);
++	if (ret) {
++		dev_err_probe(dev, ret, "failed to register notifier\n");
++		goto err_nf_cleanup;
++	}
++
++	ret = v4l2_async_register_subdev(&csi->sd);
++	if (ret) {
++		dev_err_probe(dev, ret, "failed to register subdev\n");
++		goto err_nf_unregister;
++	}
++
++	dev_info(dev, "RK3588 CSI-2 host ready: %u lanes, link %llu Hz\n",
++		 csi->lanes, csi->link_freq);
++	return 0;
++
++err_nf_unregister:
++	v4l2_async_nf_unregister(&csi->notifier);
++err_nf_cleanup:
++	v4l2_async_nf_cleanup(&csi->notifier);
++err_subdev_cleanup:
++	v4l2_subdev_cleanup(&csi->sd);
++	media_entity_cleanup(&csi->sd.entity);
++	return ret;
++}
++
++static void rk_csi2_remove(struct platform_device *pdev)
++{
++	struct rk_csi2 *csi = platform_get_drvdata(pdev);
++
++	v4l2_async_unregister_subdev(&csi->sd);
++	v4l2_async_nf_unregister(&csi->notifier);
++	v4l2_async_nf_cleanup(&csi->notifier);
++	v4l2_subdev_cleanup(&csi->sd);
++	media_entity_cleanup(&csi->sd.entity);
++}
++
++/* See RK_VICAP_DRV_NAME in rk_vicap.c. */
++#ifndef RK_CSI2_DRV_NAME
++#define RK_CSI2_DRV_NAME	"rk-csi2"
++#endif
++
++static const struct of_device_id rk_csi2_of_match[] = {
++	{ .compatible = "rockchip,rk3588-mipi-csi2" },
++	{}
++};
++MODULE_DEVICE_TABLE(of, rk_csi2_of_match);
++
++/* Not its own module: rk_vicap.c registers this driver (one init function
++ * per module, and both files are rockchip-cam). */
++struct platform_driver rk_csi2_driver = {
++	.probe = rk_csi2_probe,
++	.remove = rk_csi2_remove,
++	.driver = {
++		.name = RK_CSI2_DRV_NAME,
++		.of_match_table = rk_csi2_of_match,
++	},
++};
+--- /dev/null
++++ b/drivers/media/platform/rockchip/cam/rk_vicap.c
+@@ -0,0 +1,1244 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Rockchip RK3588 VICAP (rkcif) MIPI CSI raw capture driver
++ *
++ * Minimal V4L2 capture driver for the VICAP MIPI CSI channels: each channel
++ * takes the uncompacted RAW Bayer stream of a camera sensor through a MIPI
++ * CSI-2 host receiver subdevice (rk_csi2.c) and writes frames to memory with
++ * the VICAP DMA engine (ping-pong between two frame addresses).
++ *
++ * The VICAP has one register block per MIPI CSI host (0x100 + host * 0x100).
++ * The device tree lists the CSI host indexes in "rockchip,csi-index" and the
++ * matching input endpoints on port@0..N (v4l2-async); one V4L2 video node is
++ * registered per channel.
++ *
++  * Only the raw path is implemented: one virtual channel, uncompacted RAW
++ * output in 16-bit words per pixel, no ISP/scale/crop/readback/hdr.
++ *
++ * The video node is also where the sensor is driven from: it passes the
++ * sensor's V4L2 controls on (exposure, gain, blanking) and takes a format
++ * request as the sensor mode to select (the sensor picks its closest mode;
++ * the size cannot change while streaming).
++ *
++ * The same channels can feed an ISP instead of memory: the ISP driver asks
++ * for the online path of a CSI host (rk_vicap_to_isp_enable()), and a device
++ * tree without "rockchip,csi-index" registers no video nodes at all.
++ */
++
++#include <linux/clk.h>
++#include <linux/delay.h>
++#include <linux/interrupt.h>
++#include <linux/io.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/of_graph.h>
++#include <linux/of_platform.h>
++#include <linux/platform_device.h>
++#include <linux/pm_runtime.h>
++#include <linux/reset.h>
++#include <linux/spinlock.h>
++
++#include <media/media-device.h>
++#include <media/media-entity.h>
++#include <media/v4l2-async.h>
++#include <media/v4l2-ctrls.h>
++#include <media/v4l2-dev.h>
++#include <media/v4l2-device.h>
++#include <media/v4l2-event.h>
++#include <media/v4l2-fh.h>
++#include <media/v4l2-fwnode.h>
++#include <media/v4l2-ioctl.h>
++#include <media/v4l2-subdev.h>
++#include <media/videobuf2-dma-contig.h>
++#include <media/videobuf2-v4l2.h>
++
++#include "rk_cam.h"
++
++/* A module build of all three camera drivers under other names, to
++ * replace the built-in ones on a running board (the camera tests'
++ * ispmod.sh), defines this. */
++#ifndef RK_VICAP_DRV_NAME
++#define RK_VICAP_DRV_NAME	"rk-vicap"
++#endif
++#define RK_VICAP_MAX_CSI	4
++#define RK_VICAP_MAX_CHANS	2
++
++/* single capture stream (ID 0) of each CSI host */
++#define RK_VICAP_STREAM_ID	0
++
++struct rk_vicap;
++struct rk_vicap_chan;
++
++struct rk_vicap_buf {
++	struct vb2_v4l2_buffer vb;
++	struct list_head list;
++	dma_addr_t addr;
++};
++
++struct rk_vicap_chan {
++	struct rk_vicap *cam;
++	u32 csi_index;
++
++	struct video_device vdev;
++	struct vb2_queue queue;
++	struct mutex lock;		/* protects fmt and the streaming state */
++	spinlock_t qlock;		/* protects queued and slot[] */
++
++		struct v4l2_subdev *csi2_sd;
++	struct v4l2_ctrl_handler ctrl_handler;	/* holds the sensor's controls */
++	struct v4l2_ctrl_handler *ctrl_owner;	/* the handler they come from */
++	struct list_head queued;
++	struct rk_vicap_buf *slot[2];
++	bool streaming;
++	unsigned int sequence;
++
++	struct v4l2_pix_format fmt;
++	struct v4l2_mbus_framefmt mbus_fmt;
++};
++
++struct rk_vicap_asc {
++	struct v4l2_async_connection asc;
++	struct rk_vicap_chan *chan;
++};
++
++struct rk_vicap {
++	struct device *dev;
++	void __iomem *base;
++	struct clk_bulk_data *clks;
++	int num_clks;
++
++	struct reset_control_bulk_data rsts[3];
++	int num_rsts;
++
++	/* The IOMMU, a supplier of this device: its runtime PM state decides
++	 * when the resets may be pulsed. */
++	struct device *iommu_dev;
++
++	struct v4l2_device v4l2_dev;
++	struct media_device mdev;
++	struct v4l2_async_notifier notifier;
++
++	struct rk_vicap_chan chans[RK_VICAP_MAX_CHANS];
++	int num_chans;
++
++	/* CSI hosts whose stream goes to an ISP (one bit per host) and the
++	 * lock that holds the count below */
++	unsigned long isp_hosts;
++	struct mutex isp_lock;
++
++	int irq;
++
++	/* shared VICAP power/clock/IOMMU state */
++	struct mutex pm_lock;
++	int users;
++};
++
++static int rk_vicap_pm_get(struct rk_vicap *cam);
++static void rk_vicap_pm_put(struct rk_vicap *cam);
++
++static inline struct rk_vicap_buf *to_rk_vicap_buf(struct vb2_buffer *vb)
++{
++	return container_of(vb, struct rk_vicap_buf, vb.vb2_buf);
++}
++
++static inline u32 rk_vicap_reg(struct rk_vicap *cam, u32 off)
++{
++	return readl(cam->base + off);
++}
++
++static inline void rk_vicap_write(struct rk_vicap *cam, u32 off, u32 val)
++{
++	writel(val, cam->base + off);
++}
++
++/*
++ * Map a media bus code to the VICAP CSI data type and the V4L2 pixel format
++ * of the uncompacted RAW output.
++ */
++static int rk_vicap_mbus_to_fmt(u32 code, u32 *pixfmt, u32 *data_type)
++{
++	switch (code) {
++	case MEDIA_BUS_FMT_SBGGR10_1X10:
++		*pixfmt = V4L2_PIX_FMT_SBGGR10;
++		*data_type = MIPI_CSI2_DT_RAW10;
++		break;
++	case MEDIA_BUS_FMT_SGBRG10_1X10:
++		*pixfmt = V4L2_PIX_FMT_SGBRG10;
++		*data_type = MIPI_CSI2_DT_RAW10;
++		break;
++	case MEDIA_BUS_FMT_SGRBG10_1X10:
++		*pixfmt = V4L2_PIX_FMT_SGRBG10;
++		*data_type = MIPI_CSI2_DT_RAW10;
++		break;
++	case MEDIA_BUS_FMT_SRGGB10_1X10:
++		*pixfmt = V4L2_PIX_FMT_SRGGB10;
++		*data_type = MIPI_CSI2_DT_RAW10;
++		break;
++	default:
++		return -EINVAL;
++	}
++
++	return 0;
++}
++
++static void rk_vicap_fill_pixfmt(struct rk_vicap_chan *chan, u32 width,
++				 u32 height, u32 pixfmt)
++{
++	chan->fmt.width = width;
++	chan->fmt.height = height;
++	chan->fmt.pixelformat = pixfmt;
++	chan->fmt.field = V4L2_FIELD_NONE;
++	chan->fmt.colorspace = V4L2_COLORSPACE_RAW;
++	/* one 16-bit word per pixel for uncompacted RAW10 */
++	chan->fmt.bytesperline = ALIGN(width * 2, 8);
++	chan->fmt.sizeimage = chan->fmt.bytesperline * height;
++}
++
++/* ask the CSI-2 host (which forwards to the sensor) for the current format */
++static int rk_vicap_update_fmt_from_csi2(struct rk_vicap_chan *chan)
++{
++	struct v4l2_subdev_format sd_fmt = {
++		.pad = 1,
++		.which = V4L2_SUBDEV_FORMAT_ACTIVE,
++	};
++	u32 pixfmt, data_type;
++	int ret;
++
++	if (chan->csi2_sd) {
++		ret = v4l2_subdev_call_state_active(chan->csi2_sd, pad, get_fmt,
++						    &sd_fmt);
++		if (!ret)
++			chan->mbus_fmt = sd_fmt.format;
++	}
++
++	ret = rk_vicap_mbus_to_fmt(chan->mbus_fmt.code, &pixfmt, &data_type);
++	if (ret)
++		return ret;
++
++	rk_vicap_fill_pixfmt(chan, chan->mbus_fmt.width, chan->mbus_fmt.height,
++			     pixfmt);
++	return 0;
++}
++
++/* ---------------------------------------------------------------------------
++ * VICAP as the input of an ISP
++ * -------------------------------------------------------------------------*/
++
++/**
++ * rk_vicap_get() - the VICAP a device tree phandle names
++ * @dev: the device whose phandle is read
++ * @phandle: the property ("rockchip,vicap")
++ *
++ * The caller holds a reference and gives it back with rk_vicap_put().
++ * Returns an error pointer, -EPROBE_DEFER while VICAP is not bound.
++ */
++struct rk_vicap *rk_vicap_get(struct device *dev, const char *phandle)
++{
++	struct platform_device *pdev;
++	struct device_node *np;
++	struct rk_vicap *cam;
++
++	np = of_parse_phandle(dev->of_node, phandle, 0);
++	if (!np)
++		return ERR_PTR(-ENODEV);
++
++	pdev = of_find_device_by_node(np);
++	of_node_put(np);
++	if (!pdev)
++		return ERR_PTR(-ENODEV);
++
++	cam = platform_get_drvdata(pdev);
++	if (cam)
++		get_device(&pdev->dev);
++	platform_device_put(pdev);
++
++	return cam ?: ERR_PTR(-EPROBE_DEFER);
++}
++EXPORT_SYMBOL_GPL(rk_vicap_get);
++
++void rk_vicap_put(struct rk_vicap *cam)
++{
++	put_device(cam->dev);
++}
++EXPORT_SYMBOL_GPL(rk_vicap_put);
++
++/*
++ * Arms the channel of one CSI host for the ISP: the channel captures into
++ * the VICAP FIFO only (no write to memory) and the ISP's to-ISP channel
++ * forwards it.  A raw capture video node of the same host cannot stream at
++ * the same time.
++ */
++int rk_vicap_to_isp_enable(struct rk_vicap *cam, unsigned int csi_index,
++			   unsigned int isp_index, unsigned int width,
++			   unsigned int height)
++{
++	const u32 id = RK_VICAP_STREAM_ID;
++	int ret, i;
++
++	if (csi_index >= RK_VICAP_MAX_CSI)
++		return -EINVAL;
++
++	mutex_lock(&cam->isp_lock);
++	for (i = 0; i < cam->num_chans; i++) {
++		if (cam->chans[i].csi_index == csi_index &&
++		    cam->chans[i].streaming) {
++			mutex_unlock(&cam->isp_lock);
++			return -EBUSY;
++		}
++	}
++	if (test_and_set_bit(csi_index, &cam->isp_hosts)) {
++		mutex_unlock(&cam->isp_lock);
++		return -EBUSY;
++	}
++	mutex_unlock(&cam->isp_lock);
++
++	ret = rk_vicap_pm_get(cam);
++	if (ret) {
++		clear_bit(csi_index, &cam->isp_hosts);
++		return ret;
++	}
++
++	rk_vicap_write(cam, VICAP_GLB_CTRL,
++		       rk_vicap_reg(cam, VICAP_GLB_CTRL) | VICAP_GLB_CTRL_RESET_IDI);
++	rk_vicap_write(cam, VICAP_TOISP_CTRL(isp_index),
++		       VICAP_TOISP_CH0_EN |
++		       VICAP_TOISP_CH0_SOURCE(csi_index * 4));
++	rk_vicap_write(cam, VICAP_TOISP_CROP(isp_index), 0);
++	rk_vicap_write(cam, VICAP_TOISP_SIZE(isp_index),
++		       width | (height << 16));
++
++	rk_vicap_write(cam, VICAP_CSI_INTSTAT(csi_index),
++		       VICAP_CSI_INT_START(id) | VICAP_CSI_INT_END(id) |
++		       VICAP_CSI_INT_ERR_V1);
++	rk_vicap_write(cam, VICAP_CSI_INTEN(csi_index), 0);
++	rk_vicap_write(cam, VICAP_CSI_LINE_INT_NUM_01(csi_index), 0x3fff3fff);
++	rk_vicap_write(cam, VICAP_CSI_LINE_INT_NUM_23(csi_index), 0x3fff3fff);
++	rk_vicap_write(cam, VICAP_CSI_CTRL(csi_index),
++		       VICAP_CSI_CTRL_PRESS(3) | VICAP_CSI_CTRL_PRESS_EN |
++		       VICAP_CSI_CTRL_HURRY(3) | VICAP_CSI_CTRL_HURRY_EN |
++		       VICAP_CSI_CTRL_WATERLINE_25 | VICAP_CSI_CTRL_WATERLINE_EN);
++	rk_vicap_write(cam, VICAP_CSI_ID_CTRL1(csi_index, id),
++		       width | (height << 16));
++	rk_vicap_write(cam, VICAP_CSI_ID_CROP_START(csi_index, id), 0);
++
++	/* virtual channel 0 effect codes (24-bit packed VC/DT markers) */
++	rk_vicap_write(cam, VICAP_CSI_EFFECT_CODE(csi_index, 0), 0x02410251);
++	rk_vicap_write(cam, VICAP_CSI_EFFECT_CODE(csi_index, 1), 0x02420252);
++
++	/* compact RAW10: the ISP takes the samples as they come */
++	rk_vicap_write(cam, VICAP_CSI_ID_CTRL0(csi_index, id),
++		       VICAP_CSI_CAPTURE_EN | VICAP_CSI_CROP_EN |
++		       VICAP_CSI_OUT_RAW10 | VICAP_CSI_OUT_RAW_COMPACT |
++		       VICAP_CSI_VC(0) | VICAP_CSI_DATATYPE(MIPI_CSI2_DT_RAW10) |
++		       VICAP_CSI_HDR_NONE | VICAP_CSI_ALIGN_LSB);
++	return 0;
++}
++EXPORT_SYMBOL_GPL(rk_vicap_to_isp_enable);
++
++void rk_vicap_to_isp_disable(struct rk_vicap *cam, unsigned int csi_index,
++			     unsigned int isp_index)
++{
++	const u32 id = RK_VICAP_STREAM_ID;
++	u32 val;
++
++	val = rk_vicap_reg(cam, VICAP_CSI_ID_CTRL0(csi_index, id));
++	rk_vicap_write(cam, VICAP_CSI_ID_CTRL0(csi_index, id),
++		       val & ~VICAP_CSI_CAPTURE_EN);
++
++	val = rk_vicap_reg(cam, VICAP_TOISP_CTRL(isp_index));
++	rk_vicap_write(cam, VICAP_TOISP_CTRL(isp_index),
++		       val & ~VICAP_TOISP_CH0_EN);
++
++	rk_vicap_write(cam, VICAP_CSI_INTSTAT(csi_index),
++		       VICAP_CSI_INT_START(id) | VICAP_CSI_INT_END(id) |
++		       VICAP_CSI_INT_ERR_V1);
++
++	clear_bit(csi_index, &cam->isp_hosts);
++	rk_vicap_pm_put(cam);
++}
++EXPORT_SYMBOL_GPL(rk_vicap_to_isp_disable);
++
++/* ---------------------------------------------------------------------------
++ * Hardware programming
++ * -------------------------------------------------------------------------*/
++static void rk_vicap_hw_start(struct rk_vicap_chan *chan)
++{
++	struct rk_vicap *cam = chan->cam;
++	u32 h = chan->csi_index;
++	const u32 id = RK_VICAP_STREAM_ID;
++	u32 ctrl;
++
++	rk_vicap_write(cam, VICAP_CSI_INTSTAT(h),
++		       VICAP_CSI_INT_START(id) | VICAP_CSI_INT_END(id) |
++		       VICAP_CSI_INT_ERR_V1);
++	rk_vicap_write(cam, VICAP_CSI_INTEN(h),
++		       VICAP_CSI_INT_END(id) | VICAP_CSI_INT_ERR_V1);
++
++	/* wake up / water line: sane defaults as used by the SoC bring-up */
++	rk_vicap_write(cam, VICAP_CSI_LINE_INT_NUM_01(h), 0x3fff3fff);
++	rk_vicap_write(cam, VICAP_CSI_LINE_INT_NUM_23(h), 0x3fff3fff);
++	rk_vicap_write(cam, VICAP_CSI_CTRL(h),
++		       VICAP_CSI_CTRL_PRESS(3) | VICAP_CSI_CTRL_PRESS_EN |
++		       VICAP_CSI_CTRL_HURRY(3) | VICAP_CSI_CTRL_HURRY_EN |
++		       VICAP_CSI_CTRL_WATERLINE_25 | VICAP_CSI_CTRL_WATERLINE_EN);
++
++	rk_vicap_write(cam, VICAP_CSI_ID_CTRL1(h, id),
++		       chan->fmt.width | (chan->fmt.height << 16));
++	rk_vicap_write(cam, VICAP_CSI_VLW(h, id), chan->fmt.bytesperline);
++
++	rk_vicap_write(cam, VICAP_CSI_FRM0_ADDR_Y(h, id), chan->slot[0]->addr);
++	rk_vicap_write(cam, VICAP_CSI_FRM1_ADDR_Y(h, id), chan->slot[1]->addr);
++
++	/* virtual channel 0 effect codes (24-bit packed VC/DT markers) */
++	rk_vicap_write(cam, VICAP_CSI_EFFECT_CODE(h, 0), 0x02410251);
++	rk_vicap_write(cam, VICAP_CSI_EFFECT_CODE(h, 1), 0x02420252);
++
++	ctrl = VICAP_CSI_CAPTURE_EN | VICAP_CSI_DMA_EN | VICAP_CSI_CROP_EN |
++	       VICAP_CSI_OUT_RAW10 | VICAP_CSI_OUT_RAW_UNCOMPACT |
++	       VICAP_CSI_VC(0) | VICAP_CSI_DATATYPE(MIPI_CSI2_DT_RAW10) |
++	       VICAP_CSI_HDR_NONE | VICAP_CSI_ALIGN_LSB;
++	rk_vicap_write(cam, VICAP_CSI_ID_CTRL0(h, id), ctrl);
++
++	dev_dbg(cam->dev,
++		"host%u id%u: ctrl0=0x%08x ctrl1=0x%08x vlw=%u INTEN=0x%08x addr0=%llx addr1=%llx\n",
++		h, id, rk_vicap_reg(cam, VICAP_CSI_ID_CTRL0(h, id)),
++		rk_vicap_reg(cam, VICAP_CSI_ID_CTRL1(h, id)),
++		rk_vicap_reg(cam, VICAP_CSI_VLW(h, id)),
++		rk_vicap_reg(cam, VICAP_CSI_INTEN(h)),
++		(unsigned long long)chan->slot[0]->addr,
++		(unsigned long long)chan->slot[1]->addr);
++}
++
++static void rk_vicap_hw_stop(struct rk_vicap_chan *chan)
++{
++	struct rk_vicap *cam = chan->cam;
++	u32 h = chan->csi_index;
++	const u32 id = RK_VICAP_STREAM_ID;
++	u32 val;
++
++	val = rk_vicap_reg(cam, VICAP_CSI_ID_CTRL0(h, id));
++	rk_vicap_write(cam, VICAP_CSI_ID_CTRL0(h, id), val & ~VICAP_CSI_CAPTURE_EN);
++
++	rk_vicap_write(cam, VICAP_CSI_INTEN(h), 0);
++	rk_vicap_write(cam, VICAP_CSI_INTSTAT(h),
++		       VICAP_CSI_INT_START(id) | VICAP_CSI_INT_END(id) |
++		       VICAP_CSI_INT_ERR_V1);
++}
++
++/* ---------------------------------------------------------------------------
++ * Buffer handling
++ * -------------------------------------------------------------------------*/
++static void rk_vicap_write_slot(struct rk_vicap_chan *chan, int slot)
++{
++	struct rk_vicap *cam = chan->cam;
++	u32 h = chan->csi_index;
++	const u32 id = RK_VICAP_STREAM_ID;
++
++	if (!chan->slot[slot])
++		return;
++	rk_vicap_write(cam, slot ? VICAP_CSI_FRM1_ADDR_Y(h, id) :
++				   VICAP_CSI_FRM0_ADDR_Y(h, id),
++		       chan->slot[slot]->addr);
++}
++
++static struct rk_vicap_buf *rk_vicap_take_queued(struct rk_vicap_chan *chan)
++{
++	struct rk_vicap_buf *buf = NULL;
++	unsigned long flags;
++
++	spin_lock_irqsave(&chan->qlock, flags);
++	if (!list_empty(&chan->queued)) {
++		buf = list_first_entry(&chan->queued, struct rk_vicap_buf, list);
++		list_del(&buf->list);
++	}
++	spin_unlock_irqrestore(&chan->qlock, flags);
++	return buf;
++}
++
++static void rk_vicap_complete_slot(struct rk_vicap_chan *chan, int slot)
++{
++	struct rk_vicap_buf *buf;
++	unsigned long flags;
++
++	spin_lock_irqsave(&chan->qlock, flags);
++	buf = chan->slot[slot];
++	if (!list_empty(&chan->queued)) {
++		chan->slot[slot] = list_first_entry(&chan->queued,
++						    struct rk_vicap_buf, list);
++		list_del(&chan->slot[slot]->list);
++	} else {
++		chan->slot[slot] = NULL;
++	}
++	rk_vicap_write_slot(chan, slot);
++	spin_unlock_irqrestore(&chan->qlock, flags);
++
++	if (buf) {
++		buf->vb.vb2_buf.timestamp = ktime_get_boottime_ns();
++		buf->vb.sequence = chan->sequence++;
++		buf->vb.field = V4L2_FIELD_NONE;
++		vb2_buffer_done(&buf->vb.vb2_buf, VB2_BUF_STATE_DONE);
++	}
++}
++
++static irqreturn_t rk_vicap_irq(int irq, void *data)
++{
++	struct rk_vicap *cam = data;
++	const u32 id = RK_VICAP_STREAM_ID;
++	bool handled = false;
++	int i;
++
++	for (i = 0; i < cam->num_chans; i++) {
++		struct rk_vicap_chan *chan = &cam->chans[i];
++		u32 h = chan->csi_index;
++		u32 stat;
++
++		stat = rk_vicap_reg(cam, VICAP_CSI_INTSTAT(h));
++		if (!stat)
++			continue;
++
++		/* write 1 to clear */
++		rk_vicap_write(cam, VICAP_CSI_INTSTAT(h), stat);
++		handled = true;
++
++		if (stat & VICAP_CSI_INT_ERR_V1)
++			dev_err_ratelimited(cam->dev,
++					    "VICAP CSI host %u error: 0x%08x\n",
++					    h, stat);
++
++		if (stat & VICAP_CSI_INT_FRM0_END(id))
++			rk_vicap_complete_slot(chan, 0);
++		if (stat & VICAP_CSI_INT_FRM1_END(id))
++			rk_vicap_complete_slot(chan, 1);
++	}
++
++	return handled ? IRQ_HANDLED : IRQ_NONE;
++}
++
++/* ---------------------------------------------------------------------------
++ * Shared power / clock / IOMMU management
++ * -------------------------------------------------------------------------*/
++static int rk_vicap_pm_get(struct rk_vicap *cam)
++{
++	unsigned int i;
++	int ret;
++
++	mutex_lock(&cam->pm_lock);
++	if (cam->users > 0) {
++		cam->users++;
++		mutex_unlock(&cam->pm_lock);
++		return 0;
++	}
++
++	/*
++	 * Pulse the VICAP resets before powering the device (and its IOMMU
++	 * supplier) up: resetting the block after rk_iommu_enable() would
++	 * clear the IOMMU paging configuration and make the DMA bypass the
++	 * IOMMU, writing raw frames to physical address 0. The IOMMU driver
++	 * only enables paging when its own device is resumed, and that device
++	 * idles from a work item once this one has suspended, so wait until it
++	 * has; if it has not, the core runs without the reset.
++	 */
++	for (i = 0; i < 200 && cam->iommu_dev && !pm_runtime_suspended(cam->iommu_dev); i++)
++		usleep_range(1000, 2000);
++
++	if (!cam->iommu_dev || pm_runtime_suspended(cam->iommu_dev)) {
++		reset_control_bulk_assert(cam->num_rsts, cam->rsts);
++		udelay(5);
++		reset_control_bulk_deassert(cam->num_rsts, cam->rsts);
++	} else {
++		dev_warn(cam->dev, "the IOMMU stayed active, core not reset\n");
++	}
++
++	ret = pm_runtime_resume_and_get(cam->dev);
++	if (ret) {
++		mutex_unlock(&cam->pm_lock);
++		return ret;
++	}
++
++	ret = clk_bulk_prepare_enable(cam->num_clks, cam->clks);
++	if (ret) {
++		pm_runtime_put(cam->dev);
++		mutex_unlock(&cam->pm_lock);
++		return ret;
++	}
++
++	cam->users = 1;
++	mutex_unlock(&cam->pm_lock);
++	return 0;
++}
++
++static void rk_vicap_pm_put(struct rk_vicap *cam)
++{
++	mutex_lock(&cam->pm_lock);
++	if (--cam->users == 0) {
++		clk_bulk_disable_unprepare(cam->num_clks, cam->clks);
++		pm_runtime_put(cam->dev);
++	}
++	mutex_unlock(&cam->pm_lock);
++}
++
++/* ---------------------------------------------------------------------------
++ * vb2 ops
++ * -------------------------------------------------------------------------*/
++static int rk_vicap_queue_setup(struct vb2_queue *q, unsigned int *num_buffers,
++				unsigned int *num_planes, unsigned int sizes[],
++				struct device *alloc_devs[])
++{
++	struct rk_vicap_chan *chan = vb2_get_drv_priv(q);
++	unsigned int size = chan->fmt.sizeimage;
++
++	if (*num_planes) {
++		if (sizes[0] < size)
++			return -EINVAL;
++		return 0;
++	}
++
++	*num_planes = 1;
++	sizes[0] = size;
++	alloc_devs[0] = chan->cam->dev;
++	return 0;
++}
++
++static int rk_vicap_buf_init(struct vb2_buffer *vb)
++{
++	struct rk_vicap_buf *buf = to_rk_vicap_buf(vb);
++
++	INIT_LIST_HEAD(&buf->list);
++	buf->addr = vb2_dma_contig_plane_dma_addr(vb, 0);
++	return 0;
++}
++
++static int rk_vicap_buf_prepare(struct vb2_buffer *vb)
++{
++	struct rk_vicap_chan *chan = vb2_get_drv_priv(vb->vb2_queue);
++
++	if (vb2_plane_size(vb, 0) < chan->fmt.sizeimage)
++		return -EINVAL;
++
++	vb2_set_plane_payload(vb, 0, chan->fmt.sizeimage);
++	return 0;
++}
++
++static void rk_vicap_buf_queue(struct vb2_buffer *vb)
++{
++	struct rk_vicap_chan *chan = vb2_get_drv_priv(vb->vb2_queue);
++	struct rk_vicap_buf *buf = to_rk_vicap_buf(vb);
++	unsigned long flags;
++
++	spin_lock_irqsave(&chan->qlock, flags);
++	list_add_tail(&buf->list, &chan->queued);
++	if (chan->streaming) {
++		int slot;
++
++		for (slot = 0; slot < 2; slot++) {
++			if (chan->slot[slot] || list_empty(&chan->queued))
++				continue;
++			chan->slot[slot] = list_first_entry(&chan->queued,
++							    struct rk_vicap_buf,
++							    list);
++			list_del(&chan->slot[slot]->list);
++			rk_vicap_write_slot(chan, slot);
++		}
++	}
++	spin_unlock_irqrestore(&chan->qlock, flags);
++}
++
++static void rk_vicap_return_buffers(struct rk_vicap_chan *chan,
++				    enum vb2_buffer_state state)
++{
++	struct rk_vicap_buf *buf, *tmp;
++	LIST_HEAD(local);
++	unsigned long flags;
++
++	spin_lock_irqsave(&chan->qlock, flags);
++	list_splice_init(&chan->queued, &local);
++	for (int slot = 0; slot < 2; slot++) {
++		if (chan->slot[slot]) {
++			list_add_tail(&chan->slot[slot]->list, &local);
++			chan->slot[slot] = NULL;
++		}
++	}
++	spin_unlock_irqrestore(&chan->qlock, flags);
++
++	list_for_each_entry_safe(buf, tmp, &local, list) {
++		list_del(&buf->list);
++		vb2_buffer_done(&buf->vb.vb2_buf, state);
++	}
++}
++
++/*
++ * The video node passes the sensor's controls on, so that an application
++ * drives the sensor through the node it captures from.  The sensor is bound
++ * by the time the queue streams; a handler cannot take references back, so
++ * this happens once per channel.
++ */
++static void rk_vicap_add_sensor_controls(struct rk_vicap_chan *chan)
++{
++	struct v4l2_subdev *sensor = rk_csi2_get_sensor(chan->csi2_sd);
++
++	if (!sensor || !sensor->ctrl_handler || chan->ctrl_owner)
++		return;
++	if (v4l2_ctrl_add_handler(&chan->ctrl_handler, sensor->ctrl_handler, NULL, true))
++		dev_err(chan->cam->dev, "host %u: failed to pass the sensor controls on\n",
++			chan->csi_index);
++	else
++		chan->ctrl_owner = sensor->ctrl_handler;
++}
++
++static int rk_vicap_start_streaming(struct vb2_queue *q, unsigned int count)
++{
++	struct rk_vicap_chan *chan = vb2_get_drv_priv(q);
++	struct rk_vicap *cam = chan->cam;
++	int ret;
++
++	if (!chan->csi2_sd) {
++		ret = -ENODEV;
++		goto err_return_buffers;
++	}
++
++	if (test_bit(chan->csi_index, &cam->isp_hosts)) {
++		dev_err(cam->dev, "host %u feeds an ISP\n", chan->csi_index);
++		ret = -EBUSY;
++		goto err_return_buffers;
++	}
++
++	rk_vicap_add_sensor_controls(chan);
++
++
++	ret = rk_vicap_update_fmt_from_csi2(chan);
++	if (ret) {
++		dev_err(cam->dev, "host %u: failed to get the CSI-2 format: %d\n",
++			chan->csi_index, ret);
++		goto err_return_buffers;
++	}
++
++	ret = rk_vicap_pm_get(cam);
++	if (ret) {
++		dev_err(cam->dev, "host %u: failed to power on: %d\n",
++			chan->csi_index, ret);
++		goto err_return_buffers;
++	}
++
++	/* bind the first two buffers to the ping-pong frame addresses */
++	chan->slot[0] = rk_vicap_take_queued(chan);
++	chan->slot[1] = rk_vicap_take_queued(chan);
++	if (!chan->slot[0] || !chan->slot[1]) {
++		ret = -ENOBUFS;
++		goto err_put_pm;
++	}
++
++	chan->sequence = 0;
++	chan->streaming = true;
++
++	rk_vicap_hw_start(chan);
++
++	ret = v4l2_subdev_call(chan->csi2_sd, video, s_stream, 1);
++	if (ret == -ENOIOCTLCMD)
++		ret = 0;
++	if (ret) {
++		dev_err(cam->dev, "host %u: failed to start CSI-2 stream: %d\n",
++			chan->csi_index, ret);
++		chan->streaming = false;
++		rk_vicap_hw_stop(chan);
++		goto err_put_pm;
++	}
++
++	return 0;
++
++err_put_pm:
++	rk_vicap_pm_put(cam);
++err_return_buffers:
++	/*
++	 * vb2_start_streaming() queued all buffers before calling us and
++	 * expects them back in QUEUED state when we fail.
++	 */
++	rk_vicap_return_buffers(chan, VB2_BUF_STATE_QUEUED);
++	return ret;
++}
++
++static void rk_vicap_stop_streaming(struct vb2_queue *q)
++{
++	struct rk_vicap_chan *chan = vb2_get_drv_priv(q);
++	struct rk_vicap *cam = chan->cam;
++
++	rk_vicap_hw_stop(chan);
++	if (chan->csi2_sd)
++		v4l2_subdev_call(chan->csi2_sd, video, s_stream, 0);
++	chan->streaming = false;
++
++	rk_vicap_pm_put(cam);
++
++	rk_vicap_return_buffers(chan, VB2_BUF_STATE_ERROR);
++}
++
++static const struct vb2_ops rk_vicap_vb2_ops = {
++	.queue_setup = rk_vicap_queue_setup,
++	.buf_init = rk_vicap_buf_init,
++	.buf_prepare = rk_vicap_buf_prepare,
++	.buf_queue = rk_vicap_buf_queue,
++	.start_streaming = rk_vicap_start_streaming,
++	.stop_streaming = rk_vicap_stop_streaming,
++	.wait_prepare = vb2_ops_wait_prepare,
++	.wait_finish = vb2_ops_wait_finish,
++};
++
++/* ---------------------------------------------------------------------------
++ * V4L2 ioctls
++ * -------------------------------------------------------------------------*/
++static int rk_vicap_querycap(struct file *file, void *priv,
++			     struct v4l2_capability *cap)
++{
++	strscpy(cap->driver, RK_VICAP_DRV_NAME, sizeof(cap->driver));
++	strscpy(cap->card, "rockchip,rk3588-cif", sizeof(cap->card));
++	return 0;
++}
++
++static int rk_vicap_enum_fmt(struct file *file, void *priv,
++			     struct v4l2_fmtdesc *f)
++{
++	if (f->index > 0)
++		return -EINVAL;
++	f->pixelformat = V4L2_PIX_FMT_SBGGR10;
++	f->type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
++	return 0;
++}
++
++static int rk_vicap_g_fmt(struct file *file, void *priv, struct v4l2_format *f)
++{
++	struct rk_vicap_chan *chan = video_drvdata(file);
++
++	/* keep the reported format in sync with the sensor/csi2 chain */
++	if (!vb2_is_busy(&chan->queue))
++		rk_vicap_update_fmt_from_csi2(chan);
++	f->fmt.pix = chan->fmt;
++	return 0;
++}
++
++static int rk_vicap_try_fmt(struct file *file, void *priv, struct v4l2_format *f)
++{
++	struct v4l2_pix_format fmt = {
++		.pixelformat = V4L2_PIX_FMT_SBGGR10,
++		.field = V4L2_FIELD_NONE,
++		.colorspace = V4L2_COLORSPACE_RAW,
++	};
++
++	fmt.width = f->fmt.pix.width ? f->fmt.pix.width : 1632;
++	fmt.height = f->fmt.pix.height ? f->fmt.pix.height : 1224;
++	fmt.bytesperline = ALIGN(fmt.width * 2, 8);
++	fmt.sizeimage = fmt.bytesperline * fmt.height;
++	f->fmt.pix = fmt;
++	return 0;
++}
++
++static int rk_vicap_s_fmt(struct file *file, void *priv, struct v4l2_format *f)
++{
++	struct rk_vicap_chan *chan = video_drvdata(file);
++	int ret;
++
++	if (vb2_is_busy(&chan->queue))
++		return -EBUSY;
++
++	/*
++	 * The sensor decides the size: a request for another size reaches it
++	 * through the CSI-2 host, which answers with its mode closest to it.  A
++	 * sensor driver that cannot switch keeps its mode.
++	 */
++	if (chan->csi2_sd && f->fmt.pix.width && f->fmt.pix.height &&
++	    (f->fmt.pix.width != chan->fmt.width || f->fmt.pix.height != chan->fmt.height)) {
++		struct v4l2_subdev_format sd_fmt = {
++			.pad = 1,
++			.which = V4L2_SUBDEV_FORMAT_ACTIVE,
++			.format.width = f->fmt.pix.width,
++			.format.height = f->fmt.pix.height,
++		};
++
++		ret = v4l2_subdev_call_state_active(chan->csi2_sd, pad, set_fmt, &sd_fmt);
++		if (ret && ret != -ENOIOCTLCMD)
++			return ret;
++	}
++
++	ret = rk_vicap_update_fmt_from_csi2(chan);
++	if (ret)
++		return ret;
++
++	f->fmt.pix = chan->fmt;
++	return 0;
++}
++
++static const struct v4l2_ioctl_ops rk_vicap_ioctl_ops = {
++	.vidioc_querycap = rk_vicap_querycap,
++	.vidioc_enum_fmt_vid_cap = rk_vicap_enum_fmt,
++	.vidioc_g_fmt_vid_cap = rk_vicap_g_fmt,
++	.vidioc_try_fmt_vid_cap = rk_vicap_try_fmt,
++	.vidioc_s_fmt_vid_cap = rk_vicap_s_fmt,
++	.vidioc_reqbufs = vb2_ioctl_reqbufs,
++	.vidioc_querybuf = vb2_ioctl_querybuf,
++	.vidioc_qbuf = vb2_ioctl_qbuf,
++	.vidioc_expbuf = vb2_ioctl_expbuf,
++	.vidioc_dqbuf = vb2_ioctl_dqbuf,
++	.vidioc_create_bufs = vb2_ioctl_create_bufs,
++	.vidioc_prepare_buf = vb2_ioctl_prepare_buf,
++	.vidioc_streamon = vb2_ioctl_streamon,
++	.vidioc_streamoff = vb2_ioctl_streamoff,
++};
++
++static const struct v4l2_file_operations rk_vicap_fops = {
++	.owner = THIS_MODULE,
++	.open = v4l2_fh_open,
++	.release = vb2_fop_release,
++	.poll = vb2_fop_poll,
++	.mmap = vb2_fop_mmap,
++	.unlocked_ioctl = video_ioctl2,
++};
++
++/* ---------------------------------------------------------------------------
++ * Async matching of the CSI-2 host subdevices
++ * -------------------------------------------------------------------------*/
++static int rk_vicap_notify_bound(struct v4l2_async_notifier *notifier,
++				 struct v4l2_subdev *sd,
++				 struct v4l2_async_connection *asc)
++{
++	struct rk_vicap_asc *vasc = container_of(asc, struct rk_vicap_asc, asc);
++	struct rk_vicap_chan *chan = vasc->chan;
++
++	chan->csi2_sd = sd;
++	dev_info(chan->cam->dev, "host %u bound %s\n", chan->csi_index,
++		 sd->name);
++	return 0;
++}
++
++static void rk_vicap_notify_unbind(struct v4l2_async_notifier *notifier,
++				   struct v4l2_subdev *sd,
++				   struct v4l2_async_connection *asc)
++{
++	struct rk_vicap_asc *vasc = container_of(asc, struct rk_vicap_asc, asc);
++
++	vasc->chan->csi2_sd = NULL;
++}
++
++static const struct v4l2_async_notifier_operations rk_vicap_notifier_ops = {
++	.bound = rk_vicap_notify_bound,
++	.unbind = rk_vicap_notify_unbind,
++};
++
++static int rk_vicap_parse_dt(struct rk_vicap *cam)
++{
++	struct fwnode_handle *fwnode = dev_fwnode(cam->dev);
++	u32 idxs[RK_VICAP_MAX_CHANS];
++	int n_idx, i, ret;
++
++	/*
++	 * Without "rockchip,csi-index" the channels all feed an ISP: VICAP
++	 * then only provides the online path (rk_vicap_to_isp_enable()).
++	 */
++	n_idx = fwnode_property_count_u32(fwnode, "rockchip,csi-index");
++	if (n_idx < 0) {
++		cam->num_chans = 0;
++		return 0;
++	}
++	if (n_idx == 0) {
++		dev_err(cam->dev, "empty rockchip,csi-index\n");
++		return -EINVAL;
++	}
++	if (n_idx > RK_VICAP_MAX_CHANS) {
++		dev_err(cam->dev, "too many rockchip,csi-index entries (%d)\n",
++			n_idx);
++		return -EINVAL;
++	}
++
++	ret = device_property_read_u32_array(cam->dev, "rockchip,csi-index",
++					     idxs, n_idx);
++	if (ret) {
++		dev_err(cam->dev, "failed to read rockchip,csi-index: %d\n", ret);
++		return ret;
++	}
++
++	for (i = 0; i < n_idx; i++) {
++		if (idxs[i] >= RK_VICAP_MAX_CSI) {
++			dev_err(cam->dev, "invalid rockchip,csi-index %u\n",
++				idxs[i]);
++			return -EINVAL;
++		}
++	}
++
++	v4l2_async_nf_init(&cam->notifier, &cam->v4l2_dev);
++	cam->notifier.ops = &rk_vicap_notifier_ops;
++
++	for (i = 0; i < n_idx; i++) {
++		struct rk_vicap_chan *chan = &cam->chans[i];
++		struct rk_vicap_asc *vasc;
++		struct fwnode_handle *ep;
++
++		chan->cam = cam;
++		chan->csi_index = idxs[i];
++
++		ep = fwnode_graph_get_endpoint_by_id(fwnode, i, 0, 0);
++		if (!ep) {
++			dev_err(cam->dev, "no input endpoint on port %d\n", i);
++			ret = -ENODEV;
++			goto err_nf_cleanup;
++		}
++
++		vasc = v4l2_async_nf_add_fwnode_remote(&cam->notifier, ep,
++						       struct rk_vicap_asc);
++		fwnode_handle_put(ep);
++		if (IS_ERR(vasc)) {
++			dev_err(cam->dev, "failed to add CSI-2 connection %d\n", i);
++			ret = PTR_ERR(vasc);
++			goto err_nf_cleanup;
++		}
++		vasc->chan = chan;
++	}
++
++	cam->num_chans = n_idx;
++	return 0;
++
++err_nf_cleanup:
++	v4l2_async_nf_cleanup(&cam->notifier);
++	return ret;
++}
++
++/* ---------------------------------------------------------------------------
++ * Probe / remove
++ * -------------------------------------------------------------------------*/
++static const char * const rk_vicap_rst_names[] = { "axi", "ahb", "dclk" };
++
++static int rk_vicap_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct rk_vicap *cam;
++	struct device_node *np;
++	int ret, i, j;
++
++	cam = devm_kzalloc(dev, sizeof(*cam), GFP_KERNEL);
++	if (!cam)
++		return -ENOMEM;
++
++	cam->dev = dev;
++	platform_set_drvdata(pdev, cam);
++
++	cam->base = devm_platform_ioremap_resource(pdev, 0);
++	if (IS_ERR(cam->base))
++		return dev_err_probe(dev, PTR_ERR(cam->base), "failed to map registers\n");
++
++	np = of_parse_phandle(dev->of_node, "iommus", 0);
++	if (np) {
++		struct platform_device *iommu = of_find_device_by_node(np);
++
++		if (iommu) {
++			cam->iommu_dev = get_device(&iommu->dev);
++			platform_device_put(iommu);
++		}
++		of_node_put(np);
++	}
++
++	cam->irq = platform_get_irq(pdev, 0);
++	if (cam->irq < 0)
++		return dev_err_probe(dev, cam->irq, "failed to get irq\n");
++
++	cam->num_clks = devm_clk_bulk_get_all(dev, &cam->clks);
++	if (cam->num_clks < 0)
++		return dev_err_probe(dev, cam->num_clks, "failed to get clocks\n");
++
++	for (i = 0; i < ARRAY_SIZE(rk_vicap_rst_names); i++)
++		cam->rsts[i].id = rk_vicap_rst_names[i];
++	ret = devm_reset_control_bulk_get_exclusive(dev, ARRAY_SIZE(rk_vicap_rst_names),
++						    cam->rsts);
++	if (ret)
++		return dev_err_probe(dev, ret, "failed to get resets\n");
++	cam->num_rsts = ARRAY_SIZE(rk_vicap_rst_names);
++
++	ret = devm_request_irq(dev, cam->irq, rk_vicap_irq, 0, dev_name(dev), cam);
++	if (ret)
++		return dev_err_probe(dev, ret, "failed to request irq\n");
++
++	mutex_init(&cam->pm_lock);
++	mutex_init(&cam->isp_lock);
++
++	strscpy(cam->mdev.model, RK_VICAP_DRV_NAME, sizeof(cam->mdev.model));
++	cam->mdev.dev = dev;
++	media_device_init(&cam->mdev);
++
++	cam->v4l2_dev.mdev = &cam->mdev;
++	cam->v4l2_dev.dev = dev;
++	ret = v4l2_device_register(dev, &cam->v4l2_dev);
++	if (ret) {
++		dev_err_probe(dev, ret, "failed to register v4l2 device\n");
++		goto err_media_cleanup;
++	}
++
++	ret = media_device_register(&cam->mdev);
++	if (ret) {
++		dev_err_probe(dev, ret, "failed to register media device\n");
++		goto err_v4l2_unregister;
++	}
++
++	ret = rk_vicap_parse_dt(cam);
++	if (ret)
++		goto err_media_unregister;
++
++	pm_runtime_enable(dev);
++
++	for (i = 0; i < cam->num_chans; i++) {
++		struct rk_vicap_chan *chan = &cam->chans[i];
++		struct vb2_queue *q = &chan->queue;
++		struct video_device *vdev = &chan->vdev;
++
++		mutex_init(&chan->lock);
++		spin_lock_init(&chan->qlock);
++		INIT_LIST_HEAD(&chan->queued);
++		ret = v4l2_ctrl_handler_init(&chan->ctrl_handler, 12);
++		if (ret)
++			goto err_vdevs;
++
++
++		chan->mbus_fmt.code = MEDIA_BUS_FMT_SBGGR10_1X10;
++		chan->mbus_fmt.width = 1632;
++		chan->mbus_fmt.height = 1224;
++		chan->mbus_fmt.field = V4L2_FIELD_NONE;
++		chan->mbus_fmt.colorspace = V4L2_COLORSPACE_RAW;
++		rk_vicap_fill_pixfmt(chan, chan->mbus_fmt.width,
++				     chan->mbus_fmt.height,
++				     V4L2_PIX_FMT_SBGGR10);
++
++		q->type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
++		q->io_modes = VB2_MMAP | VB2_DMABUF;
++		q->ops = &rk_vicap_vb2_ops;
++		q->mem_ops = &vb2_dma_contig_memops;
++		q->dev = dev;
++		q->drv_priv = chan;
++		q->buf_struct_size = sizeof(struct rk_vicap_buf);
++		q->timestamp_flags = V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC;
++		q->lock = &chan->lock;
++		q->min_queued_buffers = 2;
++		/*
++		 * The DMA of this SoC is not coherent with the CPU caches, so
++		 * the default mapping of the buffers is not cacheable: reading
++		 * a frame through it is several times slower than reading a
++		 * heap buffer.  Let user space ask for cacheable buffers
++		 * (V4L2_MEMORY_FLAG_NON_COHERENT); vb2 then syncs the caches
++		 * around the DMA.
++		 */
++		q->allow_cache_hints = true;
++		ret = vb2_queue_init(q);
++		if (ret) {
++			dev_err_probe(dev, ret, "failed to init vb2 queue %d\n", i);
++			goto err_vdevs;
++		}
++
++		strscpy(vdev->name, "rk-vicap", sizeof(vdev->name));
++		vdev->v4l2_dev = &cam->v4l2_dev;
++		vdev->fops = &rk_vicap_fops;
++		vdev->ioctl_ops = &rk_vicap_ioctl_ops;
++		vdev->release = video_device_release_empty;
++		vdev->lock = &chan->lock;
++		vdev->queue = q;
++		vdev->ctrl_handler = &chan->ctrl_handler;
++		vdev->device_caps = V4L2_CAP_VIDEO_CAPTURE | V4L2_CAP_STREAMING;
++		vdev->vfl_dir = VFL_DIR_RX;
++		video_set_drvdata(vdev, chan);
++
++		ret = video_register_device(vdev, VFL_TYPE_VIDEO, -1);
++		if (ret) {
++			dev_err_probe(dev, ret, "failed to register video device %d\n", i);
++			goto err_vdevs;
++		}
++
++		dev_info(dev, "RK3588 VICAP host %u registered as %s\n",
++			 chan->csi_index, video_device_node_name(vdev));
++	}
++
++	/*
++	 * Without channels there is nobody to wait for: the CSI-2 hosts
++	 * register with this device and the ISPs bind to them.
++	 */
++	if (cam->num_chans) {
++		ret = v4l2_async_nf_register(&cam->notifier);
++		if (ret) {
++			dev_err_probe(dev, ret, "failed to register notifier\n");
++			goto err_vdevs;
++		}
++	}
++
++	return 0;
++
++err_vdevs:
++	for (j = 0; j < i; j++)
++		video_unregister_device(&cam->chans[j].vdev);
++	/* The handler of a channel that was not reached holds nothing. */
++	for (j = 0; j < cam->num_chans; j++)
++		v4l2_ctrl_handler_free(&cam->chans[j].ctrl_handler);
++	pm_runtime_disable(dev);
++	v4l2_async_nf_cleanup(&cam->notifier);
++	goto err_media_unregister;
++
++err_media_unregister:
++	media_device_unregister(&cam->mdev);
++err_v4l2_unregister:
++	v4l2_device_unregister(&cam->v4l2_dev);
++err_media_cleanup:
++	media_device_cleanup(&cam->mdev);
++	mutex_destroy(&cam->pm_lock);
++	return ret;
++}
++
++static void rk_vicap_remove(struct platform_device *pdev)
++{
++	struct rk_vicap *cam = platform_get_drvdata(pdev);
++	int i;
++
++	pm_runtime_disable(cam->dev);
++	v4l2_async_nf_unregister(&cam->notifier);
++	v4l2_async_nf_cleanup(&cam->notifier);
++	for (i = 0; i < cam->num_chans; i++) {
++		video_unregister_device(&cam->chans[i].vdev);
++		v4l2_ctrl_handler_free(&cam->chans[i].ctrl_handler);
++		mutex_destroy(&cam->chans[i].lock);
++	}
++	media_device_unregister(&cam->mdev);
++	v4l2_device_unregister(&cam->v4l2_dev);
++	media_device_cleanup(&cam->mdev);
++	mutex_destroy(&cam->isp_lock);
++	mutex_destroy(&cam->pm_lock);
++	if (cam->iommu_dev)
++		put_device(cam->iommu_dev);
++}
++
++static const struct of_device_id rk_vicap_of_match[] = {
++	{ .compatible = "rockchip,rk3588-vicap" },
++	{}
++};
++MODULE_DEVICE_TABLE(of, rk_vicap_of_match);
++
++static struct platform_driver rk_vicap_driver = {
++	.probe = rk_vicap_probe,
++	.remove = rk_vicap_remove,
++	.driver = {
++		.name = RK_VICAP_DRV_NAME,
++		.of_match_table = rk_vicap_of_match,
++	},
++};
++
++/* The CSI-2 hosts are registered from here: one init function per module. */
++static int __init rk_cam_init(void)
++{
++	int ret = platform_driver_register(&rk_vicap_driver);
++
++	if (ret)
++		return ret;
++	ret = platform_driver_register(&rk_csi2_driver);
++	if (ret)
++		platform_driver_unregister(&rk_vicap_driver);
++	return ret;
++}
++module_init(rk_cam_init);
++
++static void __exit rk_cam_exit(void)
++{
++	platform_driver_unregister(&rk_csi2_driver);
++	platform_driver_unregister(&rk_vicap_driver);
++}
++module_exit(rk_cam_exit);
++
++MODULE_DESCRIPTION("Rockchip RK3588 MIPI CSI-2 + VICAP capture driver");
++MODULE_LICENSE("GPL");

@@ -1,0 +1,15 @@
+service vendor.usb_hal_rockchip /vendor/bin/hw/android.hardware.usb-service.rockchip
+    class hal
+    user system
+    group system
+
+# The HAL writes the Type-C role attributes on behalf of UsbPortManager (for
+# example when switching to host mode).  The kernel creates them root:root
+# 0644; open them for the HAL's group.
+on boot
+    chown root system /sys/class/typec/port0/data_role
+    chown root system /sys/class/typec/port0/power_role
+    chown root system /sys/class/typec/port0/port_type
+    chmod 0664 /sys/class/typec/port0/data_role
+    chmod 0664 /sys/class/typec/port0/power_role
+    chmod 0664 /sys/class/typec/port0/port_type

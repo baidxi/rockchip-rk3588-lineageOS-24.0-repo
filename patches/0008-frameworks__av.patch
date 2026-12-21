@@ -1,0 +1,192 @@
+diff --git a/media/codec2/sfplugin/utils/Codec2BufferUtils.cpp b/media/codec2/sfplugin/utils/Codec2BufferUtils.cpp
+index 27b1b78186..094ca79176 100644
+--- a/media/codec2/sfplugin/utils/Codec2BufferUtils.cpp
++++ b/media/codec2/sfplugin/utils/Codec2BufferUtils.cpp
+@@ -615,6 +615,133 @@ MediaImage2 CreateYUV420SemiPlanarMediaImage2(
+     };
+ }
+ 
++// Clips |v| to [min, max].
++#define CLIP3(min,v,max) (((v) < (min)) ? (min) : (((max) > (v)) ? (v) : (max)))
++
++static inline bool is8Bit(const C2PlaneInfo &p) {
++    return p.allocatedDepth == 8 && p.bitDepth == 8 && p.rightShift == 0
++            && p.endianness == C2PlaneInfo::NATIVE;
++}
++
++#if defined(__ARM_NEON) || defined(__ARM_NEON__)
++#include <arm_neon.h>
++
++// NEON form of the generic loop of ConvertRGBToPlanarYUV below: the same
++// weights and offsets, so the same result.
++static inline int32x4_t convertLanesNeon(const int16x4_t r, const int16x4_t g,
++                                         const int16x4_t b, const int16_t *weights,
++                                         int32_t offset) {
++    int32x4_t sum = vmulq_s32(vmovl_s16(r), vdupq_n_s32(weights[0]));
++    sum = vmlaq_s32(sum, vmovl_s16(g), vdupq_n_s32(weights[1]));
++    sum = vmlaq_s32(sum, vmovl_s16(b), vdupq_n_s32(weights[2]));
++
++    return vaddq_s32(vshrq_n_s32(sum, 8), vdupq_n_s32(offset));
++}
++
++// Saturates to a byte and clips to [low, high].
++static inline uint8x16_t clipLanesNeon(const int32x4_t s0, const int32x4_t s1,
++                                       const int32x4_t s2, const int32x4_t s3,
++                                       uint8_t low, uint8_t high) {
++    const int16x8_t n01 = vcombine_s16(vqmovn_s32(s0), vqmovn_s32(s1));
++    const int16x8_t n23 = vcombine_s16(vqmovn_s32(s2), vqmovn_s32(s3));
++
++    return vmaxq_u8(vminq_u8(vcombine_u8(vqmovun_s16(n01), vqmovun_s16(n23)),
++                             vdupq_n_u8(high)),
++                    vdupq_n_u8(low));
++}
++
++// Luma of sixteen pixels.
++static inline uint8x16_t luma16Neon(const uint8x16_t r, const uint8x16_t g,
++                                    const uint8x16_t b, const int16_t *weights,
++                                    int32_t offset, uint8_t low, uint8_t high) {
++    const int16x8_t rl = vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(r)));
++    const int16x8_t gl = vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(g)));
++    const int16x8_t bl = vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(b)));
++    const int16x8_t rh = vreinterpretq_s16_u16(vmovl_u8(vget_high_u8(r)));
++    const int16x8_t gh = vreinterpretq_s16_u16(vmovl_u8(vget_high_u8(g)));
++    const int16x8_t bh = vreinterpretq_s16_u16(vmovl_u8(vget_high_u8(b)));
++
++    return clipLanesNeon(convertLanesNeon(vget_low_s16(rl), vget_low_s16(gl),
++                                          vget_low_s16(bl), weights, offset),
++                         convertLanesNeon(vget_high_s16(rl), vget_high_s16(gl),
++                                          vget_high_s16(bl), weights, offset),
++                         convertLanesNeon(vget_low_s16(rh), vget_low_s16(gh),
++                                          vget_low_s16(bh), weights, offset),
++                         convertLanesNeon(vget_high_s16(rh), vget_high_s16(gh),
++                                          vget_high_s16(bh), weights, offset),
++                         low, high);
++}
++
++// Chroma of the eight even pixels of sixteen: the generic loop samples the
++// top left pixel of every 2x2 block.
++static inline uint8x8_t chroma8Neon(const uint8x16_t r, const uint8x16_t g,
++                                    const uint8x16_t b, const int16_t *weights,
++                                    int32_t offset, uint8_t low, uint8_t high) {
++    const uint8x8_t even = { 0, 2, 4, 6, 8, 10, 12, 14 };
++    const int16x8_t r8 = vreinterpretq_s16_u16(vmovl_u8(vqtbl1_u8(r, even)));
++    const int16x8_t g8 = vreinterpretq_s16_u16(vmovl_u8(vqtbl1_u8(g, even)));
++    const int16x8_t b8 = vreinterpretq_s16_u16(vmovl_u8(vqtbl1_u8(b, even)));
++    const int32x4_t s0 = convertLanesNeon(vget_low_s16(r8), vget_low_s16(g8),
++                                          vget_low_s16(b8), weights, offset);
++    const int32x4_t s1 = convertLanesNeon(vget_high_s16(r8), vget_high_s16(g8),
++                                          vget_high_s16(b8), weights, offset);
++
++    return vmax_u8(vmin_u8(vqmovun_s16(vcombine_s16(vqmovn_s32(s0), vqmovn_s32(s1))),
++                           vdup_n_u8(high)),
++                   vdup_n_u8(low));
++}
++
++// Converts a buffer of packed 8888 pixels, |rowBytes| between the rows and
++// the colour components at |red|, |green| and |blue| in a pixel.
++static void convertPacked8888Neon(const uint8_t *pixel, ssize_t rowBytes,
++                                  unsigned int red, unsigned int green, unsigned int blue,
++                                  uint8_t *dstY, uint8_t *dstU, uint8_t *dstV,
++                                  size_t dstStride, size_t width, size_t height,
++                                  const int16_t (*weights)[3], uint8_t zeroLvl,
++                                  uint8_t maxLvlLuma, uint8_t maxLvlChroma) {
++    const size_t width16 = width / 16 * 16;
++
++    for (size_t y = 0; y < height; y++) {
++        const uint8_t *row = pixel + y * rowBytes;
++        uint8_t *yrow = dstY + y * dstStride;
++        // Chroma only on the even rows, as the generic loop does.
++        uint8_t *urow = dstU + (y / 2) * (dstStride >> 1);
++        uint8_t *vrow = dstV + (y / 2) * (dstStride >> 1);
++        const bool hasChroma = (y & 1) == 0;
++        size_t x;
++
++        for (x = 0; x < width16; x += 16) {
++            const uint8x16x4_t p = vld4q_u8(row + x * 4);
++            const uint8x16_t r = p.val[red], g = p.val[green], b = p.val[blue];
++
++            vst1q_u8(yrow + x, luma16Neon(r, g, b, weights[0], zeroLvl, zeroLvl, maxLvlLuma));
++            if (hasChroma) {
++                vst1_u8(urow + x / 2, chroma8Neon(r, g, b, weights[1], 128, zeroLvl, maxLvlChroma));
++                vst1_u8(vrow + x / 2, chroma8Neon(r, g, b, weights[2], 128, zeroLvl, maxLvlChroma));
++            }
++        }
++
++        // The last pixels of a row one by one.
++        for (; x < width; x++) {
++            const uint8_t *p = row + x * 4;
++            int luma = ((p[red] * weights[0][0] + p[green] * weights[0][1] +
++                         p[blue] * weights[0][2]) >> 8) + zeroLvl;
++
++            yrow[x] = CLIP3(zeroLvl, luma, maxLvlLuma);
++            if (hasChroma && (x & 1) == 0) {
++                int u = ((p[red] * weights[1][0] + p[green] * weights[1][1] +
++                          p[blue] * weights[1][2]) >> 8) + 128;
++                int v = ((p[red] * weights[2][0] + p[green] * weights[2][1] +
++                          p[blue] * weights[2][2]) >> 8) + 128;
++
++                urow[x >> 1] = CLIP3(zeroLvl, u, maxLvlChroma);
++                vrow[x >> 1] = CLIP3(zeroLvl, v, maxLvlChroma);
++            }
++        }
++    }
++}
++#endif
++
+ // Matrix coefficient to convert RGB to Planar YUV data.
+ // Each sub-array represents the 3X3 coeff used with R, G and B
+ static const int16_t bt601Matrix[2][3][3] = {
+@@ -658,7 +785,52 @@ status_t ConvertRGBToPlanarYUV(
+     uint8_t maxLvlLuma =  colorRange == C2Color::RANGE_FULL ? 255 : 235;
+     uint8_t maxLvlChroma =  colorRange == C2Color::RANGE_FULL ? 255 : 240;
+ 
+-#define CLIP3(min,v,max) (((v) < (min)) ? (min) : (((max) > (v)) ? (v) : (max)))
++    // A surface input delivers packed 8888 buffers, and the generic loop below
++    // spends more CPU time on them than a software encoder spends on encoding
++    // the result. On ARM64 they take the NEON path, which gives the same
++    // result for any of the matrices.
++#if defined(__ARM_NEON) || defined(__ARM_NEON__)
++    const C2PlaneInfo &r = layout.planes[C2PlanarLayout::PLANE_R];
++    const C2PlaneInfo &g = layout.planes[C2PlanarLayout::PLANE_G];
++    const C2PlaneInfo &b = layout.planes[C2PlanarLayout::PLANE_B];
++    const bool packed8888 = r.channel == C2PlaneInfo::CHANNEL_R
++            && g.channel == C2PlaneInfo::CHANNEL_G
++            && b.channel == C2PlaneInfo::CHANNEL_B
++            && r.colInc == 4 && g.colInc == 4 && b.colInc == 4
++            && r.rowInc == g.rowInc && r.rowInc == b.rowInc
++            && r.rootIx == g.rootIx && r.rootIx == b.rootIx
++            && is8Bit(r) && is8Bit(g) && is8Bit(b);
++    if (packed8888) {
++        // The pixel starts at the lowest of the component offsets (alpha may
++        // come before or after the colour components).
++        uint32_t first = std::min({r.offset, g.offset, b.offset});
++        if (layout.numPlanes > C2PlanarLayout::PLANE_A) {
++            first = std::min(first, layout.planes[C2PlanarLayout::PLANE_A].offset);
++        }
++        const uint32_t ro = r.offset - first, go = g.offset - first, bo = b.offset - first;
++        // Index of red, green and blue in the four bytes of a pixel.
++        unsigned int red, green, blue;
++        if (ro == 0 && go == 1 && bo == 2) {          // R,G,B,A in memory
++            red = 0; green = 1; blue = 2;
++        } else if (ro == 2 && go == 1 && bo == 0) {   // B,G,R,A
++            red = 2; green = 1; blue = 0;
++        } else if (ro == 1 && go == 2 && bo == 3) {   // A,R,G,B
++            red = 1; green = 2; blue = 3;
++        } else if (ro == 3 && go == 2 && bo == 1) {   // A,B,G,R
++            red = 3; green = 2; blue = 1;
++        } else {
++            red = 4;
++        }
++        if (red < 4) {
++            convertPacked8888Neon(pRed - ro, r.rowInc, red, green, blue,
++                                  dstY, dstU, dstV, dstStride, src.crop().width,
++                                  src.crop().height, weights, zeroLvl, maxLvlLuma,
++                                  maxLvlChroma);
++            return OK;
++        }
++    }
++#endif
++
+     for (size_t y = 0; y < src.crop().height; ++y) {
+         for (size_t x = 0; x < src.crop().width; ++x) {
+             uint8_t r = *pRed;

@@ -1,0 +1,15 @@
+# The Rockchip power HAL (hardware/rockchip/power) limits the frequencies of
+# the cpufreq policies and of the GPU's devfreq device.
+
+# The devfreq device of the GPU, panthor on RK3588; the sysfs files of devfreq
+# devices would otherwise keep the default label.
+type sysfs_devfreq, fs_type, sysfs_type;
+
+# The limits of the CPU clusters.
+allow hal_power_default sysfs_devices_system_cpu:file w_file_perms;
+
+# The limits of the GPU, reached through /sys/class/devfreq/.
+allow hal_power_default sysfs:dir search;
+allow hal_power_default sysfs:lnk_file read;
+allow hal_power_default sysfs_devfreq:dir search;
+allow hal_power_default sysfs_devfreq:file rw_file_perms;

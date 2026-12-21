@@ -1,0 +1,13 @@
+# Video nodes: the decoder node of rkvdec and the media controller the
+# Codec 2 HAL (hardware/rockchip/media) allocates the decode requests from,
+# the two rk-vicap capture nodes of the camera HAL (hardware/rockchip/
+# camera), which runs as cameraserver in the media group, and the UVC gadget
+# output node opened by DeviceAsWebcam (uid system).  system owns the nodes so
+# that both the system uid and the media group can open them.
+/dev/video*               0660   system     media
+/dev/media*               0660   root       media
+
+# The rfkill control node used by the Bluetooth HAL (hardware/rockchip/bluetooth)
+# to power the AP6275P on and off. The kernel creates it root-only, so the HAL
+# running as bluetooth cannot open it without this rule.
+/dev/rfkill               0660   bluetooth  bluetooth

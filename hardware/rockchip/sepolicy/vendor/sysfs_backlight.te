@@ -1,0 +1,5 @@
+# The panel backlight of the Rockchip boards: the pwm-backlight class device
+# (device tree node "backlight") was not given a label by the platform.
+# hardware/rockchip/lights exposes it as LightType::BACKLIGHT and the HWC3
+# service dims the panel through its sysfs attributes.
+type sysfs_backlight, fs_type, sysfs_type;

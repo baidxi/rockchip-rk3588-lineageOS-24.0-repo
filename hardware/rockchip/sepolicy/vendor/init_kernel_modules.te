@@ -1,0 +1,5 @@
+# init loads the kernel modules of /vendor/lib/modules at boot (the board's
+# init.kernel-modules.rc: the video decoder with its helpers and the video
+# encoder).  The platform lets init read vendor files and only ueventd load
+# them.
+allow init vendor_kernel_modules:system module_load;

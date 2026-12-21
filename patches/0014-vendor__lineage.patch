@@ -1,0 +1,198 @@
+diff --git a/build/envsetup.sh b/build/envsetup.sh
+index 7a8d1d97..4c65f082 100644
+--- a/build/envsetup.sh
++++ b/build/envsetup.sh
+@@ -1022,3 +1022,103 @@ function build_kernel() {
+     chmod -x "${target_kernel_dir}/"*
+     echo "Kernel build output copied to ${target_kernel_dir}/"
+ }
++
++# ============================================================================
++# Local addition (2026-12-14): restore the interactive menu for bare `lunch`.
++#
++# This tree's print_lunch_menu dumps COMMON_LUNCH_CHOICES with an empty
++# target context, which fails the product config for every product, so bare
++# `lunch` printed no menu.  Here we enumerate the choices with a valid
++# bootstrap context instead and drive the original lunch() with the picked
++# combo.  Rockchip targets are listed first.
++# ============================================================================
++
++if ! declare -f _lineage_orig_lunch >/dev/null 2>&1; then
++    eval "_lineage_orig_$(declare -f lunch)"
++fi
++
++ROCKCHIP_LUNCH_BOOTSTRAP_PRODUCT=aosp_arm64
++ROCKCHIP_LUNCH_BOOTSTRAP_RELEASE=trunk_staging
++
++function _rk_lunch_choices()
++{
++    TARGET_BUILD_APPS= \
++    TARGET_PRODUCT=$ROCKCHIP_LUNCH_BOOTSTRAP_PRODUCT \
++    TARGET_RELEASE=$ROCKCHIP_LUNCH_BOOTSTRAP_RELEASE \
++    TARGET_BUILD_VARIANT=eng \
++    _get_build_var_cached COMMON_LUNCH_CHOICES 2>/dev/null
++}
++
++function _rk_print_lunch_menu()
++{
++    local choice rk=() other=() all=()
++    # Sort in the C locale so that the numbering of the menu is stable: in
++    # UTF-8 locales (en_US.UTF-8, zh_CN.UTF-8, ...) sort(1) ignores '-' at the
++    # primary collation level, which reorders "lineage_rk3588-foo" against
++    # "lineage_rk3588s_fily_8pro-foo" and makes the picked number resolve to a
++    # different combo than the one that was displayed.
++    for choice in $(_rk_lunch_choices | LC_ALL=C sort); do
++        case "$choice" in
++            lineage_rk*|*-rk35*) rk+=("$choice");;
++            *) other+=("$choice");;
++        esac
++    done
++    all=("${rk[@]}" "${other[@]}")
++    echo
++    echo "Lunch menu ... pick a combo:"
++    local i=1
++    for choice in "${all[@]}"; do
++        printf '     %2d. %s\n' "$i" "$choice"
++        i=$((i+1))
++    done
++    _RK_LUNCH_MENU=("${all[@]}")
++}
++
++function lunch()
++{
++    if [[ $# -gt 0 ]]; then
++        _lineage_orig_lunch "$@"
++        return $?
++    fi
++
++    _rk_print_lunch_menu
++    local default=""
++    for c in "${_RK_LUNCH_MENU[@]}"; do
++        case "$c" in lineage_rk*) default="$c"; break;; esac
++    done
++    echo -n "Which would you like? [${default:-aosp_arm64-trunk_staging-eng}] "
++    local answer
++    if ! read -r answer; then
++        return 1
++    fi
++    if [[ -z "$answer" ]]; then
++        answer="$default"
++    elif [[ "$answer" =~ ^[0-9]+$ ]]; then
++        # Map the number to the combo by walking the array: index arithmetic
++        # on an array is not portable across shells (bash is 0-based, zsh is
++        # 1-based, so "${_RK_LUNCH_MENU[$((answer-1))]}" picked the item one
++        # slot too early in zsh).
++        local answer_num="$answer" picked="" n=0 choice
++        for choice in "${_RK_LUNCH_MENU[@]}"; do
++            n=$((n + 1))
++            if [[ "$n" -eq "$answer_num" ]]; then
++                picked="$choice"
++                break
++            fi
++        done
++        answer="$picked"
++    fi
++    [[ -z "$answer" ]] && { echo "No valid choice."; return 1; }
++    # COMMON_LUNCH_CHOICES entries are <product>-<variant>; this envsetup's
++    # lunch() only accepts <product>-<release>-<variant>, so insert the
++    # release (lineage targets use vendor/lineage/vars/aosp_target_release).
++    if [[ $(awk -v s="$answer" 'BEGIN{print gsub(/-/,"-",s)}') -eq 1 ]]; then
++        if [[ "$answer" == lineage_* ]]; then
++            source "${ANDROID_BUILD_TOP}/vendor/lineage/vars/aosp_target_release"
++            answer="${answer%-*}-$aosp_target_release-${answer##*-}"
++        else
++            answer="${answer%-*}-trunk_staging-${answer##*-}"
++        fi
++    fi
++    _lineage_orig_lunch "$answer"
++}
+diff --git a/config/common.mk b/config/common.mk
+index c3a9eedf..ba2f2fe2 100644
+--- a/config/common.mk
++++ b/config/common.mk
+@@ -279,6 +279,7 @@ PRODUCT_PACKAGE_OVERLAYS += \
+     vendor/lineage/overlay/no-rro
+ 
+ PRODUCT_PACKAGES += \
++    ConnectivityResourcesOverlay \
+     DocumentsUIOverlay \
+     LineageFrameworksOverlay \
+     NetworkStackOverlay \
+diff --git a/overlay/rro_packages/ConnectivityResourcesOverlay/Android.bp b/overlay/rro_packages/ConnectivityResourcesOverlay/Android.bp
+new file mode 100644
+index 00000000..d864ad4a
+--- /dev/null
++++ b/overlay/rro_packages/ConnectivityResourcesOverlay/Android.bp
+@@ -0,0 +1,9 @@
++//
++// Copyright (C) 2026 The LineageOS Project
++// SPDX-License-Identifier: Apache-2.0
++//
++
++runtime_resource_overlay {
++    name: "ConnectivityResourcesOverlay",
++    product_specific: true,
++}
+diff --git a/overlay/rro_packages/ConnectivityResourcesOverlay/AndroidManifest.xml b/overlay/rro_packages/ConnectivityResourcesOverlay/AndroidManifest.xml
+new file mode 100644
+index 00000000..01336aaf
+--- /dev/null
++++ b/overlay/rro_packages/ConnectivityResourcesOverlay/AndroidManifest.xml
+@@ -0,0 +1,14 @@
++<?xml version="1.0" encoding="utf-8"?>
++<!--
++     Copyright (C) 2026 The LineageOS Project
++     SPDX-License-Identifier: Apache-2.0
++-->
++<manifest xmlns:android="http://schemas.android.com/apk/res/android"
++    package="com.android.connectivity.resources.overlay">
++
++    <overlay
++        android:isStatic="true"
++        android:priority="100"
++        android:targetPackage="com.android.connectivity.resources"
++        android:targetName="ServiceConnectivityResourcesConfig" />
++</manifest>
+diff --git a/overlay/rro_packages/ConnectivityResourcesOverlay/res/values/config.xml b/overlay/rro_packages/ConnectivityResourcesOverlay/res/values/config.xml
+new file mode 100644
+index 00000000..58cf6da1
+--- /dev/null
++++ b/overlay/rro_packages/ConnectivityResourcesOverlay/res/values/config.xml
+@@ -0,0 +1,13 @@
++<?xml version="1.0" encoding="utf-8"?>
++<!--
++    Copyright (C) 2026 The LineageOS Project
++    SPDX-License-Identifier: Apache-2.0
++-->
++<resources>
++
++    <!-- URL returned by ConnectivityManager#getCaptivePortalServerUrl().
++         Same China-reachable endpoint as the NetworkStack validation URL;
++         the AOSP default (connectivitycheck.gstatic.com) is blocked there. -->
++    <string translatable="false" name="config_networkCaptivePortalServerUrl">http://connectivitycheck.gstatic.cn/generate_204</string>
++
++</resources>
+diff --git a/overlay/rro_packages/NetworkStackOverlay/res/values/config.xml b/overlay/rro_packages/NetworkStackOverlay/res/values/config.xml
+index aef5c9ca..6205ac7d 100644
+--- a/overlay/rro_packages/NetworkStackOverlay/res/values/config.xml
++++ b/overlay/rro_packages/NetworkStackOverlay/res/values/config.xml
+@@ -19,4 +19,19 @@
+     <!-- Configuration for including DHCP client hostname option -->
+     <bool name="config_dhcp_client_hostname">true</bool>
+ 
++    <!-- Network validation (captive portal detection) URLs.
++         The AOSP defaults (connectivitycheck.gstatic.com, www.google.com) are
++         not reachable from mainland China, which makes every network report
++         "connected, no internet" / restricted.  Use endpoints that answer
++         with HTTP 204 as NetworkMonitor requires: the Google China endpoint
++         (same one AOSP uses for MCC 460) plus, as fallbacks, the endpoints
++         commonly used by Chinese OEMs. -->
++    <string name="config_captive_portal_http_url" translatable="false">http://connectivitycheck.gstatic.cn/generate_204</string>
++    <string name="config_captive_portal_https_url" translatable="false">https://connectivitycheck.gstatic.cn/generate_204</string>
++    <string-array name="config_captive_portal_fallback_urls" translatable="false">
++        <item>http://connectivitycheck.platform.hicloud.com/generate_204</item>
++        <item>http://www.googleapis.cn/generate_204</item>
++        <item>http://connect.rom.miui.com/generate_204</item>
++    </string-array>
++
+ </resources>

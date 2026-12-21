@@ -1,0 +1,235 @@
+From: LineageOS Rockchip port
+Subject: [PATCH] scripts/clang-tools: gen_compile_commands: handle out-of-tree builds
+
+The gen_compile_commands.py script assumed that all .cmd files found
+under the scanned directory were produced by a single kernel build
+root, and that archive/modules.order metadata paths were relative to
+the current working directory.
+
+When the build output directory is separate from the source tree, or
+contains a nested build directory, this caused generated sources and
+.mod.c files to be resolved against the wrong directory, and caused
+archive/modules.order processing to fail when run outside the build
+root.
+
+Resolve archive and modules.order member paths against the -d build
+root, derive the build root for each .cmd file from the target object
+path recorded in savedcmd_ so nested build trees use the correct
+directory entry and relative path resolution, fall back to ar (and
+parse thin archives directly if needed) when llvm-ar is unavailable,
+and skip .cmd files that cannot be opened instead of aborting the
+whole run.
+
+---
+--- a/scripts/clang-tools/gen_compile_commands.py
++++ b/scripts/clang-tools/gen_compile_commands.py
+@@ -12,6 +12,7 @@
+ import logging
+ import os
+ import re
++import shutil
+ import subprocess
+ import sys
+ 
+@@ -19,7 +20,7 @@
+ _DEFAULT_LOG_LEVEL = 'WARNING'
+ 
+ _FILENAME_PATTERN = r'^\..*\.cmd$'
+-_LINE_PATTERN = r'^(saved)?cmd_[^ ]*\.o := (?P<command_prefix>.* )(?P<file_path>[^ ]*\.[cS]) *(;|$)'
++_LINE_PATTERN = r'^(saved)?cmd_(?P<object>[^ ]*\.o) := (?P<command_prefix>.* )(?P<file_path>[^ ]*\.[cS]) *(;|$)'
+ _VALID_LOG_LEVELS = ['DEBUG', 'INFO', 'WARNING', 'ERROR', 'CRITICAL']
+ # The tools/ directory adopts a different build system, and produces .cmd
+ # files in a different format. Do not support it.
+@@ -54,7 +55,7 @@
+                         default=_DEFAULT_LOG_LEVEL, help=log_level_help)
+ 
+     ar_help = 'command used for parsing .a archives'
+-    parser.add_argument('-a', '--ar', type=str, default='llvm-ar', help=ar_help)
++    parser.add_argument('-a', '--ar', type=str, default=None, help=ar_help)
+ 
+     paths_help = ('directories to search or files to parse '
+                   '(files should be *.o, *.a, or modules.order). '
+@@ -63,10 +64,12 @@
+ 
+     args = parser.parse_args()
+ 
++    ar = args.ar or shutil.which('llvm-ar') or shutil.which('ar') or 'llvm-ar'
++
+     return (args.log_level,
+             os.path.realpath(args.directory),
+             args.output,
+-            args.ar,
++            ar,
+             args.paths if len(args.paths) > 0 else [args.directory])
+ 
+ 
+@@ -109,22 +112,101 @@
+     return os.path.join(dir, '.' + base + '.cmd')
+ 
+ 
+-def cmdfiles_for_a(archive, ar):
++def cmdfile_build_root(cmdfile, object_path, fallback_root):
++    """Determine the build directory that a .cmd file belongs to.
++
++    The target object path written in a .cmd file is relative to the build
++    directory (objtree), while the .cmd file itself lives in the directory of
++    the object. Stripping the object's directory from the .cmd file's directory
++    therefore gives the build root. This also works when the scanned tree
++    contains nested build directories.
++
++    Args:
++        cmdfile: The .cmd file path.
++        object_path: The target object path extracted from the .cmd file.
++        fallback_root: Directory to use when the build root cannot be derived.
++
++    Returns:
++        The build directory for the .cmd file.
++    """
++    if os.path.isabs(object_path):
++        return fallback_root
++    cmddir = os.path.realpath(os.path.dirname(cmdfile))
++    objdir = os.path.dirname(os.path.normpath(object_path))
++    if not objdir or objdir == '.':
++        return cmddir
++    if cmddir.endswith(os.sep + objdir):
++        return cmddir[:-len(objdir) - 1] or os.sep
++    return fallback_root
++
++
++def thin_archive_members(archive):
++    """List member names of a thin archive without invoking ar."""
++    members = []
++    with open(archive, 'rb') as f:
++        if f.read(8) != b'!<thin>\n':
++            return None
++        longnames = b''
++        while True:
++            hdr = f.read(60)
++            if not hdr:
++                break
++            if len(hdr) < 60:
++                return None
++            name = hdr[0:16].decode('latin-1').rstrip(' ')
++            try:
++                size = int(hdr[48:58].decode('latin-1').strip() or '0')
++            except ValueError:
++                return None
++            if name == '//':
++                longnames = f.read(size)
++                continue
++            if name in ('/', '/SYM64/'):
++                f.seek(size, os.SEEK_CUR)
++                continue
++            if name.startswith('/'):
++                try:
++                    offset = int(name[1:].rstrip('/'))
++                except ValueError:
++                    return None
++                end = longnames.find(b'/\n', offset)
++                if end < 0:
++                    return None
++                members.append(longnames[offset:end].decode())
++            else:
++                members.append(name.rstrip('/'))
++            # Thin archives store no member data; size is the referenced size.
++    return members
++
++
++def cmdfiles_for_a(archive, ar, root_directory):
+     """Generate the iterator of .cmd files associated with the archive.
+ 
+     Parse the given archive, and yield every .cmd file used to build it.
+ 
+     Args:
+         archive: The archive to parse
++        ar: Command used for parsing the archive
++        root_directory: The build directory the archive was produced in
+ 
+     Yields:
+         The path to every .cmd file found
+     """
+-    for obj in subprocess.check_output([ar, '-t', archive]).decode().split():
+-        yield to_cmdfile(obj)
++    try:
++        output = subprocess.check_output([ar, '-t', archive],
++                                         stderr=subprocess.DEVNULL)
++        members = output.decode().split()
++    except (FileNotFoundError, subprocess.CalledProcessError) as err:
++        members = thin_archive_members(archive)
++        if members is None:
++            raise
++        logging.info('Could not list %s with %s (%s); parsed thin archive directly',
++                     archive, ar, err)
++    for obj in members:
++        yield to_cmdfile(os.path.join(root_directory, obj))
+ 
+ 
+-def cmdfiles_for_modorder(modorder):
++def cmdfiles_for_modorder(modorder, root_directory):
+     """Generate the iterator of .cmd files associated with the modules.order.
+ 
+     Parse the given modules.order, and yield every .cmd file used to build the
+@@ -132,6 +214,7 @@
+ 
+     Args:
+         modorder: The modules.order file to parse
++        root_directory: The build directory the modules.order was produced in
+ 
+     Yields:
+         The path to every .cmd file found
+@@ -142,11 +225,11 @@
+             base, ext = os.path.splitext(obj)
+             if ext != '.o':
+                 sys.exit('{}: module path must end with .o'.format(obj))
+-            mod = base + '.mod'
++            mod = os.path.join(root_directory, base + '.mod')
+             # Read from *.mod, to get a list of objects that compose the module.
+             with open(mod) as m:
+                 for mod_line in m:
+-                    yield to_cmdfile(mod_line.rstrip())
++                    yield to_cmdfile(os.path.join(root_directory, mod_line.rstrip()))
+ 
+ 
+ def process_line(root_directory, command_prefix, file_path):
+@@ -202,23 +285,29 @@
+         if os.path.isdir(path):
+             cmdfiles = cmdfiles_in_dir(path)
+         elif path.endswith('.a'):
+-            cmdfiles = cmdfiles_for_a(path, ar)
++            cmdfiles = cmdfiles_for_a(path, ar, directory)
+         elif path.endswith('modules.order'):
+-            cmdfiles = cmdfiles_for_modorder(path)
++            cmdfiles = cmdfiles_for_modorder(path, directory)
+         else:
+             sys.exit('{}: unknown file type'.format(path))
+ 
+         for cmdfile in cmdfiles:
+-            with open(cmdfile, 'rt') as f:
+-                result = line_matcher.match(f.readline())
+-                if result:
+-                    try:
+-                        entry = process_line(directory, result.group('command_prefix'),
+-                                             result.group('file_path'))
+-                        compile_commands.append(entry)
+-                    except ValueError as err:
+-                        logging.info('Could not add line from %s: %s',
+-                                     cmdfile, err)
++            try:
++                with open(cmdfile, 'rt') as f:
++                    result = line_matcher.match(f.readline())
++            except OSError as err:
++                logging.info('Could not open %s: %s', cmdfile, err)
++                continue
++            if result:
++                root_directory = cmdfile_build_root(
++                    cmdfile, result.group('object'), directory)
++                try:
++                    entry = process_line(root_directory, result.group('command_prefix'),
++                                         result.group('file_path'))
++                    compile_commands.append(entry)
++                except ValueError as err:
++                    logging.info('Could not add line from %s: %s',
++                                 cmdfile, err)
+ 
+     with open(output, 'wt') as f:
+         json.dump(sorted(compile_commands, key=lambda x: x["file"]), f, indent=2, sort_keys=True)

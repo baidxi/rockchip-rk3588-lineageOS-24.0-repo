@@ -1,0 +1,263 @@
+From: LineageOS Rockchip port
+Subject: [PATCH] drm/panel: add the Focaltech OTA7290B panel driver
+
+8" 1200x1920 video mode MIPI-DSI panel of the Fily 8 Pro (init sequence
+and timings taken from the board BSP).
+---
+--- a/drivers/gpu/drm/panel/Kconfig
++++ b/drivers/gpu/drm/panel/Kconfig
+@@ -1171,4 +1171,15 @@
+ 	  Say Y here if you want to enable support for the Xinpeng
+ 	  XPP055C272 controller for 720x1280 LCD panels with MIPI/RGB/SPI
+ 	  system interfaces.
++	  
++config DRM_PANEL_FT_OTA7290B
++	tristate "Focaltech  ota7290b 8-inch 1200x1920 DSI panel"
++	depends on OF
++	depends on DRM_MIPI_DSI
++	depends on BACKLIGHT_CLASS_DEVICE
++	help
++	  Say Y here if you want to enable support for the 8-inch 1200x1920
++	  MIPI DSI video mode panel of tablet.  The panel requires no initialization 
++	  commands, only power and reset
++	  sequencing.
+ endmenu
+--- a/drivers/gpu/drm/panel/Makefile
++++ b/drivers/gpu/drm/panel/Makefile
+@@ -116,3 +116,4 @@
+ obj-$(CONFIG_DRM_PANEL_VISIONOX_R66451) += panel-visionox-r66451.o
+ obj-$(CONFIG_DRM_PANEL_WIDECHIPS_WS2401) += panel-widechips-ws2401.o
+ obj-$(CONFIG_DRM_PANEL_XINPENG_XPP055C272) += panel-xinpeng-xpp055c272.o
++obj-$(CONFIG_DRM_PANEL_FT_OTA7290B) += panel-focaltech-ota7290b.o
+--- /dev/null
++++ b/drivers/gpu/drm/panel/panel-focaltech-ota7290b.c
+@@ -0,0 +1,229 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Fily F8 Pro 8" 1200x1920 MIPI DSI panel
++ *
++ * The panel needs no initialization commands: the BSP that ships with the
++ * board drives it with power/reset sequencing and a mode only, in video
++ * burst mode on 4 lanes.
++ */
++
++#include <linux/backlight.h>
++#include <linux/delay.h>
++#include <linux/gpio/consumer.h>
++#include <linux/mod_devicetable.h>
++#include <linux/module.h>
++#include <linux/regulator/consumer.h>
++
++#include <drm/drm_crtc.h>
++#include <drm/drm_device.h>
++#include <drm/drm_mipi_dsi.h>
++#include <drm/drm_modes.h>
++#include <drm/drm_panel.h>
++
++struct ota7290b_panel {
++	struct drm_panel base;
++	struct mipi_dsi_device *dsi;
++	struct regulator *power;
++	struct gpio_desc *reset;
++	struct backlight_device *backlight;
++	bool prepared;
++};
++
++static inline struct ota7290b_panel *to_ota7290b_panel(struct drm_panel *panel)
++{
++	return container_of(panel, struct ota7290b_panel, base);
++}
++
++static int ota7290b_panel_prepare(struct drm_panel *panel)
++{
++	struct ota7290b_panel *ctx = to_ota7290b_panel(panel);
++	int ret;
++
++	if (ctx->prepared)
++		return 0;
++
++	ret = regulator_enable(ctx->power);
++	if (ret < 0)
++		return ret;
++
++	/* power on to reset assert */
++	msleep(120);
++
++	gpiod_set_value_cansleep(ctx->reset, 1);
++	msleep(200);
++	gpiod_set_value_cansleep(ctx->reset, 0);
++	/* reset release to video stream */
++	msleep(20);
++
++	ctx->prepared = true;
++
++	return 0;
++}
++
++static int ota7290b_panel_unprepare(struct drm_panel *panel)
++{
++	struct ota7290b_panel *ctx = to_ota7290b_panel(panel);
++
++	if (!ctx->prepared)
++		return 0;
++
++	gpiod_set_value_cansleep(ctx->reset, 1);
++	regulator_disable(ctx->power);
++	msleep(120);
++
++	ctx->prepared = false;
++
++	return 0;
++}
++
++static int ota7290b_panel_enable(struct drm_panel *panel)
++{
++	struct ota7290b_panel *ctx = to_ota7290b_panel(panel);
++
++	msleep(20);
++
++	if (ctx->backlight)
++		backlight_enable(ctx->backlight);
++
++	return 0;
++}
++
++static int ota7290b_panel_disable(struct drm_panel *panel)
++{
++	struct ota7290b_panel *ctx = to_ota7290b_panel(panel);
++
++	if (ctx->backlight)
++		backlight_disable(ctx->backlight);
++
++	msleep(20);
++
++	return 0;
++}
++
++static const struct drm_display_mode ota7290b_panel_mode = {
++	.clock = 160000,
++	.hdisplay = 1200,
++	.hsync_start = 1280,
++	.hsync_end = 1284,
++	.htotal = 1344,
++	.vdisplay = 1920,
++	.vsync_start = 1955,
++	.vsync_end = 1956,
++	.vtotal = 1981,
++	.width_mm = 108,
++	.height_mm = 172,
++};
++
++static int ota7290b_panel_get_modes(struct drm_panel *panel,
++				 struct drm_connector *connector)
++{
++	struct drm_display_mode *mode;
++
++	mode = drm_mode_duplicate(connector->dev, &ota7290b_panel_mode);
++	if (!mode)
++		return -ENOMEM;
++
++	drm_mode_set_name(mode);
++
++	connector->display_info.width_mm = ota7290b_panel_mode.width_mm;
++	connector->display_info.height_mm = ota7290b_panel_mode.height_mm;
++	drm_mode_probed_add(connector, mode);
++
++	return 1;
++}
++
++static const struct drm_panel_funcs ota7290b_panel_funcs = {
++	.disable = ota7290b_panel_disable,
++	.unprepare = ota7290b_panel_unprepare,
++	.prepare = ota7290b_panel_prepare,
++	.enable = ota7290b_panel_enable,
++	.get_modes = ota7290b_panel_get_modes,
++};
++
++static int ota7290b_panel_probe(struct mipi_dsi_device *dsi)
++{
++	struct ota7290b_panel *ctx;
++	int ret;
++
++	ctx = devm_kzalloc(&dsi->dev, sizeof(*ctx), GFP_KERNEL);
++	if (!ctx)
++		return -ENOMEM;
++
++	ctx->power = devm_regulator_get(&dsi->dev, "power");
++	if (IS_ERR(ctx->power))
++		return dev_err_probe(&dsi->dev, PTR_ERR(ctx->power),
++				     "Failed to get power regulator\n");
++
++	/* hold the panel in reset until it is prepared */
++	ctx->reset = devm_gpiod_get_optional(&dsi->dev, "reset",
++					     GPIOD_OUT_HIGH);
++	if (IS_ERR(ctx->reset))
++		return dev_err_probe(&dsi->dev, PTR_ERR(ctx->reset),
++				     "Failed to get reset GPIO\n");
++
++	ctx->dsi = dsi;
++	mipi_dsi_set_drvdata(dsi, ctx);
++
++	dsi->lanes = 4;
++	dsi->format = MIPI_DSI_FMT_RGB888;
++	/*
++	 * The panel is driven in video burst mode, exactly like the Rockchip
++	 * BSP does (dsi,flags = MIPI_DSI_MODE_VIDEO | MIPI_DSI_MODE_VIDEO_BURST
++	 * | MIPI_DSI_MODE_LPM | MIPI_DSI_MODE_EOT_PACKET).  In non-burst
++	 * sync-pulse mode the panel locks onto the host timing with its own
++	 * internal (OTP) porch values, which shifts the picture horizontally.
++	 */
++	dsi->mode_flags = MIPI_DSI_MODE_VIDEO |
++			  MIPI_DSI_MODE_VIDEO_BURST |
++			  MIPI_DSI_MODE_LPM |
++			  MIPI_DSI_MODE_NO_EOT_PACKET;
++
++	drm_panel_init(&ctx->base, &dsi->dev, &ota7290b_panel_funcs,
++		       DRM_MODE_CONNECTOR_DSI);
++
++	ret = drm_panel_of_backlight(&ctx->base);
++	if (ret)
++		return ret;
++
++	drm_panel_add(&ctx->base);
++
++	ret = mipi_dsi_attach(dsi);
++	if (ret < 0) {
++		drm_panel_remove(&ctx->base);
++		return ret;
++	}
++
++	return 0;
++}
++
++static void ota7290b_panel_remove(struct mipi_dsi_device *dsi)
++{
++	struct ota7290b_panel *ctx = mipi_dsi_get_drvdata(dsi);
++	int ret;
++
++	ret = mipi_dsi_detach(dsi);
++	if (ret < 0)
++		dev_err(&dsi->dev, "Failed to detach from DSI host (%d)\n", ret);
++
++	drm_panel_remove(&ctx->base);
++}
++
++static const struct of_device_id ota7290b_panel_of_match[] = {
++	{ .compatible = "focaltech,ota7290b-panel" },
++	{ /* sentinel */ }
++};
++MODULE_DEVICE_TABLE(of, ota7290b_panel_of_match);
++
++static struct mipi_dsi_driver ota7290b_panel_driver = {
++	.driver = {
++		.name = "panel-focaltech-ota7290b",
++		.of_match_table = ota7290b_panel_of_match,
++	},
++	.probe = ota7290b_panel_probe,
++	.remove = ota7290b_panel_remove,
++};
++module_mipi_dsi_driver(ota7290b_panel_driver);
++
++MODULE_AUTHOR("LineageOS Rockchip port");
++MODULE_DESCRIPTION("focaltech ota7290b 8-inch 1200x1920 MIPI DSI panel");
++MODULE_LICENSE("GPL");

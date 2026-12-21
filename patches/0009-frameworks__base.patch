@@ -1,0 +1,600 @@
+diff --git a/packages/SystemUI/AndroidManifest.xml b/packages/SystemUI/AndroidManifest.xml
+index a83e306e053c..22f50b9b4a46 100644
+--- a/packages/SystemUI/AndroidManifest.xml
++++ b/packages/SystemUI/AndroidManifest.xml
+@@ -649,6 +649,15 @@
+         <receiver android:name=".screenshot.DeleteScreenshotReceiver"
+             android:exported="false" />
+ 
++        <!-- Shows the USB function chooser when the device is plugged into a host. -->
++        <receiver android:name=".usb.UsbModeDialogReceiver"
++            android:exported="true">
++            <intent-filter>
++                <action android:name="android.hardware.usb.action.USB_STATE" />
++                <action android:name="android.hardware.usb.action.USB_PORT_CHANGED" />
++            </intent-filter>
++        </receiver>
++
+         <!-- Callback for invoking a smart action from the screenshot notification. -->
+         <receiver android:name=".screenshot.SmartActionsReceiver"
+                   android:exported="false"/>
+@@ -717,6 +726,16 @@
+             android:excludeFromRecents="true">
+         </activity>
+ 
++        <!-- started from UsbModeDialogReceiver when connected to a USB host -->
++        <activity android:name=".usb.UsbModeChooserActivity"
++            android:exported="false"
++            android:launchMode="singleTop"
++            android:theme="@style/Theme.SystemUI.Dialog.Alert"
++            android:finishOnCloseSystemDialogs="true"
++            android:excludeFromRecents="true"
++            android:showForAllUsers="true">
++        </activity>
++
+         <!-- started from AdbDebuggingManager -->
+         <activity android:name=".usb.UsbDebuggingActivity"
+             android:permission="android.permission.MANAGE_DEBUGGING"
+diff --git a/packages/SystemUI/res/values-zh-rCN/strings.xml b/packages/SystemUI/res/values-zh-rCN/strings.xml
+index 88f4a1420b3f..c6018e9d86c0 100644
+--- a/packages/SystemUI/res/values-zh-rCN/strings.xml
++++ b/packages/SystemUI/res/values-zh-rCN/strings.xml
+@@ -1893,4 +1893,13 @@
+     <string name="ace_attribution_settings_button_accessibility_description" msgid="8426163772933746374">"“设置”按钮"</string>
+     <string name="ace_attribution_thumbs_up_button_accessibility_description" msgid="3561722934830934360">"“我喜欢”反馈按钮"</string>
+     <string name="ace_attribution_thumbs_down_button_accessibility_description" msgid="5471283747650437662">"“不喜欢”反馈按钮"</string>
++
++    <!-- USB mode chooser shown when the device is connected to a USB host -->
++    <string name="usb_mode_chooser_title">USB 用途</string>
++    <string name="usb_mode_charging_only">仅充电</string>
++    <string name="usb_mode_file_transfers">文件传输</string>
++    <string name="usb_mode_ptp">PTP</string>
++    <string name="usb_mode_tethering">网络共享</string>
++    <string name="usb_mode_midi">MIDI</string>
++    <string name="usb_mode_uvc_webcam">摄像头</string>
+ </resources>
+diff --git a/packages/SystemUI/res/values/strings.xml b/packages/SystemUI/res/values/strings.xml
+index d025a3ff3a9d..c1811f606695 100644
+--- a/packages/SystemUI/res/values/strings.xml
++++ b/packages/SystemUI/res/values/strings.xml
+@@ -5062,4 +5062,13 @@
+     <!-- Accessibility label for the thumbs down button on attribution dialog. [CHAR_LIMIT=NONE] -->
+     <string name="ace_attribution_thumbs_down_button_accessibility_description">Thumbs down feedback button</string>
+ 
++    <!-- USB mode chooser shown when the device is connected to a USB host -->
++    <string name="usb_mode_chooser_title">USB preferences</string>
++    <string name="usb_mode_charging_only">No data transfer</string>
++    <string name="usb_mode_file_transfers">File Transfer</string>
++    <string name="usb_mode_ptp">PTP</string>
++    <string name="usb_mode_tethering">USB tethering</string>
++    <string name="usb_mode_midi">MIDI</string>
++    <string name="usb_mode_uvc_webcam">Webcam</string>
++
+ </resources>
+diff --git a/packages/SystemUI/src/com/android/systemui/dagger/DefaultBroadcastReceiverBinder.java b/packages/SystemUI/src/com/android/systemui/dagger/DefaultBroadcastReceiverBinder.java
+index 2459541b91b3..03484bbbfc42 100644
+--- a/packages/SystemUI/src/com/android/systemui/dagger/DefaultBroadcastReceiverBinder.java
++++ b/packages/SystemUI/src/com/android/systemui/dagger/DefaultBroadcastReceiverBinder.java
+@@ -26,6 +26,7 @@ import com.android.systemui.people.widget.PeopleSpaceWidgetPinnedReceiver;
+ import com.android.systemui.people.widget.PeopleSpaceWidgetProvider;
+ import com.android.systemui.screenshot.DeleteScreenshotReceiver;
+ import com.android.systemui.screenshot.SmartActionsReceiver;
++import com.android.systemui.usb.UsbModeDialogReceiver;
+ import com.android.systemui.user.UserDialogReceiver;
+ 
+ import dagger.Binds;
+@@ -119,4 +120,13 @@ public abstract class DefaultBroadcastReceiverBinder {
+     @ClassKey(ExtraDimDialogReceiver.class)
+     public abstract BroadcastReceiver bindExtraDimDialogReceiver(
+             ExtraDimDialogReceiver broadcastReceiver);
++
++    /**
++     *
++     */
++    @Binds
++    @IntoMap
++    @ClassKey(UsbModeDialogReceiver.class)
++    public abstract BroadcastReceiver bindUsbModeDialogReceiver(
++            UsbModeDialogReceiver broadcastReceiver);
+ }
+diff --git a/packages/SystemUI/src/com/android/systemui/usb/UsbModeChooserActivity.java b/packages/SystemUI/src/com/android/systemui/usb/UsbModeChooserActivity.java
+new file mode 100644
+index 000000000000..fc71cc0917db
+--- /dev/null
++++ b/packages/SystemUI/src/com/android/systemui/usb/UsbModeChooserActivity.java
+@@ -0,0 +1,183 @@
++/*
++ * Copyright (C) 2026 The LineageOS Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++package com.android.systemui.usb;
++
++import android.content.DialogInterface;
++import android.content.pm.PackageManager;
++import android.hardware.usb.UsbManager;
++import android.net.TetheringManager;
++import android.os.Bundle;
++import android.os.UserManager;
++import android.util.Log;
++import android.view.WindowManager;
++
++import com.android.internal.app.AlertActivity;
++import com.android.internal.app.AlertController;
++import com.android.systemui.res.R;
++
++import java.util.ArrayList;
++import java.util.List;
++
++import javax.inject.Inject;
++
++/**
++ * USB function chooser shown when the device is plugged into a host.
++ *
++ * Offers the same functions as Settings' USB preferences screen (charging only, MTP, PTP,
++ * USB tethering, MIDI and UVC webcam) without leaving the current app.
++ */
++public class UsbModeChooserActivity extends AlertActivity
++        implements DialogInterface.OnClickListener {
++    private static final String TAG = "UsbModeChooserActivity";
++
++    private static final long[] FUNCTIONS = {
++            UsbManager.FUNCTION_MTP,
++            UsbManager.FUNCTION_RNDIS,
++            UsbManager.FUNCTION_MIDI,
++            UsbManager.FUNCTION_PTP,
++            UsbManager.FUNCTION_UVC,
++            UsbManager.FUNCTION_NONE,
++    };
++    private static final int[] TITLES = {
++            R.string.usb_mode_file_transfers,
++            R.string.usb_mode_tethering,
++            R.string.usb_mode_midi,
++            R.string.usb_mode_ptp,
++            R.string.usb_mode_uvc_webcam,
++            R.string.usb_mode_charging_only,
++    };
++
++    private UsbManager mUsbManager;
++    private TetheringManager mTetheringManager;
++    private UserManager mUserManager;
++    private long[] mFunctions;
++
++    @Inject
++    public UsbModeChooserActivity() {
++        super();
++    }
++
++    @Override
++    protected void onCreate(Bundle savedInstanceState) {
++        getWindow().addSystemFlags(
++                WindowManager.LayoutParams.SYSTEM_FLAG_HIDE_NON_SYSTEM_OVERLAY_WINDOWS);
++        super.onCreate(savedInstanceState);
++        setShowWhenLocked(true);
++        setFinishOnTouchOutside(true);
++
++        mUsbManager = getSystemService(UsbManager.class);
++        mTetheringManager = getSystemService(TetheringManager.class);
++        mUserManager = getSystemService(UserManager.class);
++        if (mUsbManager == null) {
++            Log.w(TAG, "UsbManager unavailable");
++            finish();
++            return;
++        }
++
++        final List<Long> functions = new ArrayList<>();
++        final List<CharSequence> titles = new ArrayList<>();
++        for (int i = 0; i < FUNCTIONS.length; i++) {
++            if (!isFunctionSupported(FUNCTIONS[i])) {
++                continue;
++            }
++            functions.add(FUNCTIONS[i]);
++            titles.add(getString(TITLES[i]));
++        }
++        if (functions.isEmpty()) {
++            finish();
++            return;
++        }
++
++        mFunctions = new long[functions.size()];
++        final long current = mUsbManager.getCurrentFunctions();
++        int checked = 0;
++        for (int i = 0; i < mFunctions.length; i++) {
++            mFunctions[i] = functions.get(i);
++            if (mFunctions[i] == current
++                    || (current == UsbManager.FUNCTION_NCM
++                            && mFunctions[i] == UsbManager.FUNCTION_RNDIS)) {
++                checked = i;
++            }
++        }
++
++        final AlertController.AlertParams ap = mAlertParams;
++        ap.mTitle = getString(R.string.usb_mode_chooser_title);
++        ap.mItems = titles.toArray(new CharSequence[0]);
++        ap.mCheckedItem = checked;
++        ap.mIsSingleChoice = true;
++        ap.mOnClickListener = this;
++        ap.mNegativeButtonText = getString(android.R.string.cancel);
++        ap.mNegativeButtonListener = (dialog, which) -> finish();
++        setupAlert();
++    }
++
++    private boolean isFunctionSupported(long function) {
++        if ((function & UsbManager.FUNCTION_MTP) != 0
++                || (function & UsbManager.FUNCTION_PTP) != 0) {
++            if (mUserManager != null
++                    && mUserManager.hasUserRestriction(UserManager.DISALLOW_USB_FILE_TRANSFER)) {
++                return false;
++            }
++        }
++        if ((function & UsbManager.FUNCTION_RNDIS) != 0) {
++            if (mTetheringManager == null || !mTetheringManager.isTetheringSupported()) {
++                return false;
++            }
++            if (mUserManager != null && (mUserManager.hasUserRestriction(
++                    UserManager.DISALLOW_CONFIG_TETHERING) || !mUserManager.isAdminUser())) {
++                return false;
++            }
++        }
++        if ((function & UsbManager.FUNCTION_MIDI) != 0
++                && !getPackageManager().hasSystemFeature(PackageManager.FEATURE_MIDI)) {
++            return false;
++        }
++        if ((function & UsbManager.FUNCTION_UVC) != 0
++                && !UsbManager.isUvcSupportEnabled()) {
++            return false;
++        }
++        return true;
++    }
++
++    @Override
++    public void onClick(DialogInterface dialog, int which) {
++        if (which < 0 || which >= mFunctions.length) {
++            return;
++        }
++        final long function = mFunctions[which];
++        if (function == UsbManager.FUNCTION_RNDIS || function == UsbManager.FUNCTION_NCM) {
++            if (mTetheringManager != null) {
++                mTetheringManager.startTethering(TetheringManager.TETHERING_USB,
++                        getMainExecutor(),
++                        new TetheringManager.StartTetheringCallback() {
++                            @Override
++                            public void onTetheringStarted() {
++                                Log.i(TAG, "USB tethering started");
++                            }
++
++                            @Override
++                            public void onTetheringFailed(int error) {
++                                Log.w(TAG, "USB tethering failed: " + error);
++                            }
++                        });
++            }
++        } else {
++            mUsbManager.setCurrentFunctions(function);
++        }
++        dialog.dismiss();
++    }
++}
+diff --git a/packages/SystemUI/src/com/android/systemui/usb/UsbModeDialogReceiver.java b/packages/SystemUI/src/com/android/systemui/usb/UsbModeDialogReceiver.java
+new file mode 100644
+index 000000000000..2c7173fddbb9
+--- /dev/null
++++ b/packages/SystemUI/src/com/android/systemui/usb/UsbModeDialogReceiver.java
+@@ -0,0 +1,177 @@
++/*
++ * Copyright (C) 2026 The LineageOS Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++package com.android.systemui.usb;
++
++import android.content.BroadcastReceiver;
++import android.content.Context;
++import android.content.Intent;
++import android.content.SharedPreferences;
++import android.hardware.usb.UsbManager;
++import android.hardware.usb.UsbPort;
++import android.hardware.usb.UsbPortStatus;
++import android.os.Bundle;
++import android.util.Log;
++
++import javax.inject.Inject;
++
++/**
++ * Shows the USB function chooser when a USB cable is plugged into a host.
++ *
++ * The chooser is armed by a physical port attach (disconnected -> connected in device role) and
++ * shown once when the gadget is configured by the host. Gadget re-enumeration, for example when
++ * the function is switched from Settings, leaves the physical port connected and therefore does
++ * not show the dialog again.
++ */
++public class UsbModeDialogReceiver extends BroadcastReceiver {
++    private static final String TAG = "UsbModeDialogReceiver";
++    private static final String PREFS = "usb_mode_dialog";
++    private static final String KEY_INITIALIZED = "port_initialized";
++    private static final String KEY_PORT_CONNECTED = "port_connected";
++    private static final String KEY_PORT_DEVICE = "port_device";
++    private static final String KEY_ARMED = "armed";
++    private static final String KEY_GADGET_CONFIGURED = "gadget_configured";
++
++    @Inject
++    public UsbModeDialogReceiver() {
++    }
++
++    @Override
++    public void onReceive(Context context, Intent intent) {
++        final String action = intent.getAction();
++        final boolean portChanged = UsbManager.ACTION_USB_PORT_CHANGED.equals(action);
++        final boolean usbState = UsbManager.ACTION_USB_STATE.equals(action);
++        if (!portChanged && !usbState) {
++            return;
++        }
++
++        final UsbManager usbManager = context.getSystemService(UsbManager.class);
++        if (usbManager == null) {
++            return;
++        }
++        final SharedPreferences prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
++
++        if (!prefs.getBoolean(KEY_INITIALIZED, false)) {
++            initializeFromPorts(usbManager, prefs);
++            if (portChanged) {
++                // The initial state is not an attach event.
++                return;
++            }
++        }
++
++        if (portChanged) {
++            handlePortChanged(context, intent, usbManager, prefs);
++        } else {
++            handleUsbState(context, intent, prefs);
++        }
++    }
++
++    private void initializeFromPorts(UsbManager usbManager, SharedPreferences prefs) {
++        boolean connected = false;
++        boolean device = false;
++        for (UsbPort port : usbManager.getPorts()) {
++            final UsbPortStatus status = port.getStatus();
++            if (status == null) {
++                continue;
++            }
++            if (status.isConnected()) {
++                connected = true;
++                device = status.getCurrentDataRole() == UsbPortStatus.DATA_ROLE_DEVICE;
++                break;
++            }
++        }
++        prefs.edit()
++                .putBoolean(KEY_INITIALIZED, true)
++                .putBoolean(KEY_PORT_CONNECTED, connected)
++                .putBoolean(KEY_PORT_DEVICE, device)
++                .putBoolean(KEY_ARMED, false)
++                .putBoolean(KEY_GADGET_CONFIGURED, false)
++                .apply();
++    }
++
++    private void handlePortChanged(Context context, Intent intent, UsbManager usbManager,
++            SharedPreferences prefs) {
++        UsbPortStatus status =
++                intent.getParcelableExtra(UsbManager.EXTRA_PORT_STATUS, UsbPortStatus.class);
++        if (status == null) {
++            for (UsbPort port : usbManager.getPorts()) {
++                final UsbPortStatus candidate = port.getStatus();
++                if (candidate != null && candidate.isConnected()) {
++                    status = candidate;
++                    break;
++                }
++            }
++        }
++
++        final boolean connected = status != null && status.isConnected();
++        final boolean device = connected
++                && status.getCurrentDataRole() == UsbPortStatus.DATA_ROLE_DEVICE;
++        final boolean wasConnected = prefs.getBoolean(KEY_PORT_CONNECTED, false);
++        boolean armed = prefs.getBoolean(KEY_ARMED, false);
++
++        if (!connected) {
++            armed = false;
++        } else if (!wasConnected && device) {
++            // A physical cable insertion with the board acting as device.
++            armed = true;
++        }
++
++        final boolean gadgetConfigured = prefs.getBoolean(KEY_GADGET_CONFIGURED, false);
++        if (connected && armed && gadgetConfigured) {
++            armed = false;
++            showChooser(context);
++        }
++
++        prefs.edit()
++                .putBoolean(KEY_PORT_CONNECTED, connected)
++                .putBoolean(KEY_PORT_DEVICE, device)
++                .putBoolean(KEY_ARMED, armed)
++                .apply();
++    }
++
++    private void handleUsbState(Context context, Intent intent, SharedPreferences prefs) {
++        final Bundle extras = intent.getExtras();
++        if (extras == null) {
++            return;
++        }
++        final boolean connected = extras.getBoolean(UsbManager.USB_CONNECTED, false);
++        final boolean configured = extras.getBoolean(UsbManager.USB_CONFIGURED, false);
++        final boolean hostConnected = extras.getBoolean(UsbManager.USB_HOST_CONNECTED, false);
++        final boolean gadgetConfigured = connected && configured && !hostConnected;
++
++        boolean armed = prefs.getBoolean(KEY_ARMED, false);
++        if (gadgetConfigured && armed) {
++            armed = false;
++            showChooser(context);
++        }
++        prefs.edit()
++                .putBoolean(KEY_GADGET_CONFIGURED, gadgetConfigured)
++                .putBoolean(KEY_ARMED, armed)
++                .apply();
++    }
++
++    private void showChooser(Context context) {
++        final Intent chooser = new Intent(context, UsbModeChooserActivity.class)
++                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK
++                        | Intent.FLAG_ACTIVITY_SINGLE_TOP
++                        | Intent.FLAG_ACTIVITY_CLEAR_TOP);
++        try {
++            context.startActivity(chooser);
++        } catch (Exception e) {
++            Log.w(TAG, "cannot show the USB mode chooser", e);
++        }
++    }
++}
+diff --git a/packages/SystemUI/src/com/android/systemui/usb/UsbModule.kt b/packages/SystemUI/src/com/android/systemui/usb/UsbModule.kt
+index 9eb8412d4461..051742ad28ca 100644
+--- a/packages/SystemUI/src/com/android/systemui/usb/UsbModule.kt
++++ b/packages/SystemUI/src/com/android/systemui/usb/UsbModule.kt
+@@ -29,5 +29,10 @@ abstract class UsbModule {
+     @ClassKey(UsbAuthorizationActivity::class)
+     abstract fun bindUsbAuthorizationActivity(impl: UsbAuthorizationActivity): Activity
+ 
++    @Binds
++    @IntoMap
++    @ClassKey(UsbModeChooserActivity::class)
++    abstract fun bindUsbModeChooserActivity(impl: UsbModeChooserActivity): Activity
++
+     companion object {}
+ }
+diff --git a/services/core/jni/com_android_server_UsbDeviceManager.cpp b/services/core/jni/com_android_server_UsbDeviceManager.cpp
+index 4ef89d7923cf..8073ceb2029e 100644
+--- a/services/core/jni/com_android_server_UsbDeviceManager.cpp
++++ b/services/core/jni/com_android_server_UsbDeviceManager.cpp
+@@ -123,6 +123,17 @@ class NativeGadgetMonitorThread {
+             return;
+         }
+ 
++        // Report the state the UDC is in right now: the sysfs attribute only
++        // notifies on later changes, and the gadget may already be configured
++        // when system_server starts monitoring it.
++        {
++            char state[USB_STATE_MAX_LEN] = {0};
++            lseek(mMonitorFd.get(), 0, SEEK_SET);
++            if (read(mMonitorFd.get(), state, USB_STATE_MAX_LEN - 1) > 0) {
++                handleStateUpdate(state);
++            }
++        }
++
+         struct epoll_event events[EPOLL_MAX_EVENTS];
+         int nevents = 0;
+         while (true) {
+diff --git a/services/usb/java/com/android/server/usb/UsbDeviceManager.java b/services/usb/java/com/android/server/usb/UsbDeviceManager.java
+index dad657b08fc9..04180b680d52 100644
+--- a/services/usb/java/com/android/server/usb/UsbDeviceManager.java
++++ b/services/usb/java/com/android/server/usb/UsbDeviceManager.java
+@@ -599,10 +599,15 @@ public class UsbDeviceManager implements ActivityTaskManagerInternal.ScreenObser
+         mUEventObserver = new UsbUEventObserver();
+         mUEventObserver.startObserving(ACCESSORY_START_MATCH);
+ 
++        // ConfigFS kernels (mainline has no legacy /sys/class/android_usb) report
++        // the gadget connection state through /sys/class/udc/<controller>/state.
++        // The aconfig flag is only enabled on trunk_staging, so let the board
++        // resource select the UDC state path when there is no legacy node.
+         mEnableUdcSysfsUsbStateUpdate =
+-                android.hardware.usb.flags.Flags.enableUdcSysfsUsbStateUpdate()
+-                && context.getResources().getBoolean(R.bool.config_enableUdcSysfsUsbStateUpdate)
+-                && SELinux.getGenfsLabelsVersion() > MIN_SELINUX_GENFS_LABELS_VERSION;
++                context.getResources().getBoolean(R.bool.config_enableUdcSysfsUsbStateUpdate)
++                && SELinux.getGenfsLabelsVersion() > MIN_SELINUX_GENFS_LABELS_VERSION
++                && (android.hardware.usb.flags.Flags.enableUdcSysfsUsbStateUpdate()
++                        || !new File("/sys/class/android_usb").exists());
+ 
+         Slog.d(TAG, "Enable UDC Sysfs USB State Update: " + mEnableUdcSysfsUsbStateUpdate);
+         if (mEnableUdcSysfsUsbStateUpdate) {
+@@ -2578,8 +2583,22 @@ public class UsbDeviceManager implements ActivityTaskManagerInternal.ScreenObser
+                     mCurrentGadgetHalVersion = UsbManager.GADGET_HAL_V1_0;
+                     updateUsbGadgetHalVersion();
+                 }
+-                String state = FileUtils.readTextFile(new File(STATE_PATH), 0, null).trim();
+-                updateState(state);
++                String state;
++                if (new File(STATE_PATH).exists()) {
++                    state = FileUtils.readTextFile(new File(STATE_PATH), 0, null).trim();
++                } else {
++                    String udcName = SystemProperties.get(USB_CONTROLLER_NAME_PROPERTY, "");
++                    if (udcName.isEmpty()) {
++                        state = "DISCONNECTED";
++                    } else {
++                        String udcState = FileUtils.readTextFile(
++                                new File("/sys/class/udc/" + udcName + "/state"), 0, null).trim();
++                        state = gadgetStateFromUdcState(udcState);
++                    }
++                }
++                if (state != null) {
++                    updateState(state);
++                }
+             } catch (NoSuchElementException e) {
+                 Slog.e(TAG, "Usb gadget hal not found", e);
+             } catch (Exception e) {
+@@ -3114,6 +3133,25 @@ public class UsbDeviceManager implements ActivityTaskManagerInternal.ScreenObser
+         dump.end(token);
+     }
+ 
++    /** Translate the UDC sysfs state to the state names updateState() takes. */
++    private static String gadgetStateFromUdcState(String udcState) {
++        switch (udcState) {
++            case "configured":
++                return "CONFIGURED";
++            case "attached":
++            case "powered":
++            case "default":
++            case "addressed":
++                return "CONNECTED";
++            case "not attached":
++            case "suspended":
++                return "DISCONNECTED";
++            default:
++                Slog.e(TAG, "unknown UDC state " + udcState);
++                return null;
++        }
++    }
++
+     /**
+      * Update usb state (Called by native code).
+      */
+diff --git a/services/usb/java/com/android/server/usb/UsbService.java b/services/usb/java/com/android/server/usb/UsbService.java
+index ce7ae67f7508..1b4251e211bc 100644
+--- a/services/usb/java/com/android/server/usb/UsbService.java
++++ b/services/usb/java/com/android/server/usb/UsbService.java
+@@ -239,7 +239,12 @@ public class UsbService extends IUsbManager.Stub {
+             mAuthManager = new UsbAuthManager(context, mUserManager, mHostManager);
+             mHostManager.setAuthManager(mAuthManager);
+         }
+-        if (new File("/sys/class/android_usb").exists()) {
++        // ConfigFS gadgets live under /config/usb_gadget (init.usb.configfs.rc or
++        // the board's init rc). Legacy kernels also expose /sys/class/android_usb;
++        // mainline kernels only have the configfs tree and the UDC sysfs class.
++        if (new File("/sys/class/android_usb").exists()
++                || new File("/config/usb_gadget/g1").exists()
++                || !SystemProperties.get("sys.usb.controller", "").isEmpty()) {
+             mDeviceManager = new UsbDeviceManager(context, mAlsaManager, mSettingsManager,
+                     mPermissionManager);
+         }

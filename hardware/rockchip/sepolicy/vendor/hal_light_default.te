@@ -1,0 +1,13 @@
+# The Rockchip lights HAL (hardware/rockchip/lights) exposes the panel
+# backlight as LightType::BACKLIGHT and scales the 0..255 brightness the
+# framework sends to the pwm-backlight brightness attribute.
+#
+# The sysfs_backlight rules apply when the genfscon label is used; the generic
+# sysfs rules keep the HAL working on kernels where the class device keeps the
+# default sysfs label.
+allow hal_light_default sysfs:dir r_dir_perms;
+allow hal_light_default sysfs:lnk_file read;
+allow hal_light_default sysfs:file rw_file_perms;
+allow hal_light_default sysfs_backlight:dir r_dir_perms;
+allow hal_light_default sysfs_backlight:lnk_file read;
+allow hal_light_default sysfs_backlight:file rw_file_perms;

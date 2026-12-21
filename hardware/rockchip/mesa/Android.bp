@@ -1,0 +1,119 @@
+//
+// Copyright (C) 2026 The LineageOS Project
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//      http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+//
+
+package {
+    // The libraries are Mesa, MIT licensed.
+    default_applicable_licenses: ["hardware_rockchip_mesa_license"],
+}
+
+license {
+    name: "hardware_rockchip_mesa_license",
+    visibility: [":__subpackages__"],
+    license_kinds: [
+        "SPDX-license-identifier-MIT",
+    ],
+    license_text: ["LICENSE"],
+}
+
+// Mesa's Panfrost driver for the Mali-G610 on the panthor kernel driver, cross
+// built from external/mesa3d by device/rockchip/common/build/build_mesa.sh and
+// staged here (see docs/android.rst in Mesa). The EGL loader opens the
+// libEGL/libGLESv1_CM/libGLESv2 trio by ro.hardware.egl from lib64/egl; all
+// three are linked against the megadriver, which sits next to the other vendor
+// libraries because nothing carries a runpath into egl/.
+
+cc_defaults {
+    name: "hardware_rockchip_mesa_defaults",
+    vendor: true,
+    strip: {
+        none: true,
+    },
+    // Built with the NDK against the same libraries the platform provides.
+    check_elf_files: false,
+}
+
+cc_prebuilt_library_shared {
+    name: "libgallium_dri",
+    defaults: ["hardware_rockchip_mesa_defaults"],
+    arch: {
+        arm64: {
+            srcs: ["lib64/libgallium_dri.so"],
+        },
+    },
+    shared_libs: [
+        "libc",
+        "libcutils",
+        "libdl",
+        "libdrm",
+        "liblog",
+        "libm",
+        "libsync",
+        "libz",
+    ],
+}
+
+cc_prebuilt_library_shared {
+    name: "libEGL_mesa",
+    defaults: ["hardware_rockchip_mesa_defaults"],
+    arch: {
+        arm64: {
+            srcs: ["lib64/egl/libEGL_mesa.so"],
+        },
+    },
+    relative_install_path: "egl",
+    shared_libs: [
+        "libc",
+        "libcutils",
+        "libdl",
+        "libdrm",
+        "libgallium_dri",
+        "libhardware",
+        "liblog",
+        "libm",
+        "libnativewindow",
+        "libsync",
+    ],
+}
+
+cc_prebuilt_library_shared {
+    name: "libGLESv1_CM_mesa",
+    defaults: ["hardware_rockchip_mesa_defaults"],
+    arch: {
+        arm64: {
+            srcs: ["lib64/egl/libGLESv1_CM_mesa.so"],
+        },
+    },
+    relative_install_path: "egl",
+    shared_libs: [
+        "libc",
+        "libgallium_dri",
+    ],
+}
+
+cc_prebuilt_library_shared {
+    name: "libGLESv2_mesa",
+    defaults: ["hardware_rockchip_mesa_defaults"],
+    arch: {
+        arm64: {
+            srcs: ["lib64/egl/libGLESv2_mesa.so"],
+        },
+    },
+    relative_install_path: "egl",
+    shared_libs: [
+        "libc",
+        "libgallium_dri",
+    ],
+}

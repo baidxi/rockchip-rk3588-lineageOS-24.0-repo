@@ -1,0 +1,80 @@
+From: LineageOS Rockchip port
+Subject: [PATCH] drm/rockchip: vop2: fix AFBC crop geometry for rotated/scaled layers
+
+A cluster window whose AFBC source is cropped, rotated and scaled made
+the VP underrun: "POST_BUF_EMPTY irq err at vp2" flooded the log (hundreds
+of thousands of interrupts per minute) and the physical panel showed
+half a black screen with the other half flickering, while a screen
+capture (GPU composition) was fine.  The desktop wallpaper is such a
+layer: an 1920 x 1920 buffer cropped to e.g. 1746 x 1090 at (87, 415),
+scaled to 1200 x 1920 and rotated 270 degrees on a VOP2 cluster window.
+
+Two differences from the vendor driver caused it:
+
+- The AFBC active width was rounded down to 4 pixels for every SoC.
+  That is a vendor workaround for the rk3568 cluster only.  On rk3588
+  it makes WIN_AFBC_PIC_SIZE and WIN_ACT_INFO hold the rounded width
+  while the scale factors are computed from the original width of the
+  source after the rotation swap (the rotated source's height comes
+  straight from drm_rect_width(src)), so the vertical scaler expects
+  lines that the AFBC decoder never produces and the VP starves at the
+  end of every frame.
+
+- AFBC_TILE_NUM was taken from the width alone.  The tiles a row spans
+  start at the cropped x offset, which can be inside a superblock:
+  the vendor driver uses ALIGN(actual_w + (src->x1 % block_w), block_w)
+  / block_w.
+
+Also write the transform offsets into their 4 bit fields (bits 3:0 and
+19:16 of WIN*_TRANSFORMED_OFFSET, as the TRM and the vendor driver do)
+instead of 8 bit fields.
+
+---
+--- a/drivers/gpu/drm/rockchip/rockchip_drm_vop2.c
++++ b/drivers/gpu/drm/rockchip/rockchip_drm_vop2.c
+@@ -505,8 +505,9 @@
+ 	if (afbc_half_block_en)
+ 		ty &= 0x7f;
+ 
+-#define TRANSFORM_XOFFSET GENMASK(7, 0)
+-#define TRANSFORM_YOFFSET GENMASK(23, 16)
++	/* The hardware fields are 4 bits wide (WIN*_TRANSFORMED_OFFSET). */
++#define TRANSFORM_XOFFSET GENMASK(3, 0)
++#define TRANSFORM_YOFFSET GENMASK(19, 16)
+ 	return FIELD_PREP(TRANSFORM_XOFFSET, tx) |
+ 		FIELD_PREP(TRANSFORM_YOFFSET, ty);
+ }
+@@ -1281,7 +1282,17 @@
+ 		}
+ 	}
+ 
+-	if (afbc_en && actual_w % 4) {
++	/*
++	 * The rk3568 cluster needs an AFBC active width aligned to 4 pixels
++	 * (a vendor workaround for that SoC only).  On rk3588 the AFBC decoder
++	 * takes the crop through the transform offsets and the unaligned width
++	 * is legal; rounding it down here makes WIN_AFBC_PIC_SIZE/WIN_ACT_INFO
++	 * disagree with the scale factors, which are computed from the
++	 * unaligned source after the rotation swap below (a rotated AFBC layer
++	 * with a crop width that is not a multiple of 4 then starves the VP:
++	 * "POST_BUF_EMPTY irq err at vpN").
++	 */
++	if (vop2->version == VOP_VERSION_RK3568 && afbc_en && actual_w % 4) {
+ 		drm_dbg_kms(vop2->drm, "vp%d %s actual_w[%d] not 4 pixel aligned\n",
+ 			    vp->id, win->data->name, actual_w);
+ 		actual_w = ALIGN_DOWN(actual_w, 4);
+@@ -1323,7 +1334,13 @@
+ 		if (fb->modifier & AFBC_FORMAT_MOD_YTR)
+ 			afbc_format |= (1 << 4);
+ 
+-		afbc_tile_num = ALIGN(actual_w, block_w) / block_w;
++		/*
++		 * The tiles a row spans start at the cropped x offset: a crop can
++		 * start inside a superblock (src->x1 % block_w != 0) and then
++		 * takes one more tile than the width alone (the vendor driver:
++		 * ALIGN(actual_w + afbc_xoffset % block_w, block_w) / block_w).
++		 */
++		afbc_tile_num = ALIGN(actual_w + ((src->x1 >> 16) % block_w), block_w) / block_w;
+ 
+ 		/*
+ 		 * AFBC pic_vir_width is count by pixel, this is different

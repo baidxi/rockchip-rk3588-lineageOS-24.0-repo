@@ -1,0 +1,4 @@
+# The Rockchip AIDL audio HALs (hardware/rockchip/audio) use FMQ message queues
+# backed by memfd ("MessageQueue") for callbacks.  memfd inodes keep the
+# generic tmpfs label, so the HAL needs access to that type.
+allow hal_audio_default tmpfs:file { getattr map open read write };

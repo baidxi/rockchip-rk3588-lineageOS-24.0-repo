@@ -1,0 +1,113 @@
+From: LineageOS Rockchip port
+Subject: [PATCH] iommu: rockchip: support multiple power domains and all DT clocks
+
+Two small extensions for IOMMUs whose banks span more than one power
+domain and more than two clock gates (the RK3588 NPU MMU: four banks in
+RK3588_PD_NPUTOP, RK3588_PD_NPU1 and RK3588_PD_NPU2, with the ACLK/HCLK
+gates of all three cores):
+
+  * The device core attaches a device to at most one PM domain
+    (genpd_dev_pm_attach() skips devices with more than one
+    power-domains entry).  When the node lists more than one, attach them
+    all with devm_pm_domain_attach_list(): the power-domain virtual
+    devices become runtime PM suppliers of the IOMMU through the device
+    links that function creates, so the domains are resumed before
+    rk_iommu_resume() programs the banks and released after
+    rk_iommu_suspend().  (With a single genpd the driver core resumed the
+    IOMMU supplier before the consumer's probe and the bank read of an
+    unpowered domain was an SError panic.)
+
+  * Enable every clock listed in the device tree instead of looking up
+    the fixed names "aclk" and "iface": a multi-bank IOMMU needs the
+    gate of every bank's bus.  Device trees without clocks keep working
+    (0 clocks).
+
+Signed-off-by: LineageOS Rockchip port <dev@lineageos.org>
+---
+diff -ruN a/drivers/iommu/rockchip-iommu.c b/drivers/iommu/rockchip-iommu.c
+--- a/drivers/iommu/rockchip-iommu.c	2026-12-22 17:57:55.344903596 +0800
++++ b/drivers/iommu/rockchip-iommu.c	2026-12-22 17:57:55.604292395 +0800
+@@ -22,6 +22,7 @@
+ #include <linux/of.h>
+ #include <linux/of_platform.h>
+ #include <linux/platform_device.h>
++#include <linux/pm_domain.h>
+ #include <linux/pm_runtime.h>
+ #include <linux/slab.h>
+ #include <linux/spinlock.h>
+@@ -95,11 +96,6 @@
+ 	struct iommu_domain domain;
+ };
+ 
+-/* list of clocks required by IOMMU */
+-static const char * const rk_iommu_clocks[] = {
+-	"aclk", "iface",
+-};
+-
+ struct rk_iommu_ops {
+ 	phys_addr_t (*pt_address)(u32 dte);
+ 	u32 (*mk_dtentries)(dma_addr_t pt_dma);
+@@ -116,6 +112,8 @@
+ 	struct clk_bulk_data *clocks;
+ 	int num_clocks;
+ 	bool reset_disabled;
++	/* attached when the banks span more than one power domain */
++	struct dev_pm_domain_list *pd_list;
+ 	struct iommu_device iommu;
+ 	struct list_head node; /* entry in rk_iommu_domain.iommus */
+ 	struct iommu_domain *domain; /* domain to which iommu is attached */
+@@ -1267,30 +1265,37 @@
+ 	iommu->reset_disabled = device_property_read_bool(dev,
+ 					"rockchip,disable-mmu-reset");
+ 
+-	iommu->num_clocks = ARRAY_SIZE(rk_iommu_clocks);
+-	iommu->clocks = devm_kcalloc(iommu->dev, iommu->num_clocks,
+-				     sizeof(*iommu->clocks), GFP_KERNEL);
+-	if (!iommu->clocks)
+-		return -ENOMEM;
+-
+-	for (i = 0; i < iommu->num_clocks; ++i)
+-		iommu->clocks[i].id = rk_iommu_clocks[i];
+-
+ 	/*
+-	 * iommu clocks should be present for all new devices and devicetrees
+-	 * but there are older devicetrees without clocks out in the wild.
+-	 * So clocks as optional for the time being.
++	 * Take every clock the device tree lists: older device trees name only
++	 * aclk/iface, while a multi-bank IOMMU (the RK3588 NPU starts with
++	 * banks in three domains) also needs the ACLK/HCLK gates of every
++	 * bank's core.  Clocks stay optional for old device trees.
+ 	 */
+-	err = devm_clk_bulk_get(iommu->dev, iommu->num_clocks, iommu->clocks);
+-	if (err == -ENOENT)
+-		iommu->num_clocks = 0;
+-	else if (err)
+-		return err;
++	iommu->num_clocks = devm_clk_bulk_get_all(iommu->dev, &iommu->clocks);
++	if (iommu->num_clocks < 0)
++		return iommu->num_clocks;
+ 
+ 	err = clk_bulk_prepare(iommu->num_clocks, iommu->clocks);
+ 	if (err)
+ 		return err;
+ 
++	/*
++	 * A device can only be attached to a single PM domain by the driver
++	 * core.  An IOMMU whose banks are spread over several power domains
++	 * (the RK3588 NPU MMU has banks in NPUTOP, NPU1 and NPU2) attaches
++	 * them as power-domain suppliers here: the runtime PM links resume
++	 * the domains before ->runtime_resume() programs the banks and release
++	 * them after ->runtime_suspend().
++	 */
++	if (of_count_phandle_with_args(dev->of_node, "power-domains",
++				       "#power-domain-cells") > 1) {
++		err = devm_pm_domain_attach_list(dev, NULL, &iommu->pd_list);
++		if (err < 0) {
++			clk_bulk_unprepare(iommu->num_clocks, iommu->clocks);
++			return err;
++		}
++	}
++
+ 	pm_runtime_enable(dev);
+ 
+ 	for (i = 0; i < iommu->num_irq; i++) {

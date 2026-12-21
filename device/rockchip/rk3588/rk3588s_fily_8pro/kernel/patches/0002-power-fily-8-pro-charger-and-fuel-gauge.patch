@@ -1,0 +1,498 @@
+From: LineageOS Rockchip port
+Subject: [PATCH] power: Fily 8 Pro charger, fuel gauge and RK806 power-off fixes
+
+ - bq25890: program IINLIM/ICHG/VINDPM from the PD contract negotiated by
+   the Type-C port controller (the charger probes before tcpm, hence the
+   power_supply notifier + delayed work), report the battery current with
+   the documented sign, and keep the last valid NTC reading: TS_ADC 0
+   (reset / ADC restart during a VBUS transition) maps to 85.0 C which is
+   above BatteryService's 68.0 C shutdown threshold and powered the board
+   off,
+ - cw2015: it has no current sense; while charging report the charger's
+   battery current, keep the Coulomb-count estimate for discharging,
+ - rk8xx: register the power-off/restart handlers as *_PREPARE (the
+   power-off notifier chain holds rcu_read_lock() and the PMIC regmap
+   transfers sleep), and honour wakeup-source on the power key IRQ.
+---
+--- a/drivers/mfd/rk8xx-core.c
++++ b/drivers/mfd/rk8xx-core.c
+@@ -782,6 +782,18 @@
+ 	if (ret)
+ 		return dev_err_probe(dev, ret, "Failed to add irq_chip\n");
+ 
++	/*
++	 * The power key arrives on the interrupt line of the PMIC, which the
++	 * SoC's GPIO controller masks while the system suspends unless the
++	 * line is a wake source. Boards that wake from suspend on the power
++	 * key mark the PMIC with wakeup-source.
++	 */
++	if (device_property_read_bool(dev, "wakeup-source")) {
++		ret = enable_irq_wake(irq);
++		if (ret)
++			dev_warn(dev, "Failed to enable interrupt as wake source: %d\n", ret);
++	}
++
+ 	for (i = 0; i < nr_pre_init_regs; i++) {
+ 		ret = regmap_update_bits(rk808->regmap,
+ 					pre_init_reg[i].addr,
+@@ -799,8 +811,19 @@
+ 
+ 	if (device_property_read_bool(dev, "system-power-controller") ||
+ 	    device_property_read_bool(dev, "rockchip,system-power-controller")) {
++		/*
++		 * The PMIC sits on I2C/SPI and regmap_update_bits() may sleep.
++		 * SYS_OFF_MODE_POWER_OFF handlers are called from the atomic
++		 * power-off notifier chain, which holds an RCU read-side
++		 * critical section (kernel/notifier.c: rcu_read_lock()), so a
++		 * sleeping transfer there triggers
++		 * "Voluntary context switch within RCU read-side critical
++		 * section!" at rcu_note_context_switch() when PREEMPT_RCU is
++		 * enabled.  SYS_OFF_MODE_POWER_OFF_PREPARE runs before IRQs are
++		 * disabled and is explicitly allowed to sleep.
++		 */
+ 		ret = devm_register_sys_off_handler(dev,
+-				    SYS_OFF_MODE_POWER_OFF, SYS_OFF_PRIO_HIGH,
++				    SYS_OFF_MODE_POWER_OFF_PREPARE, SYS_OFF_PRIO_HIGH,
+ 				    &rk808_power_off, rk808);
+ 		if (ret)
+ 			return dev_err_probe(dev, ret,
+@@ -809,8 +832,9 @@
+ 		switch (rk808->variant) {
+ 		case RK809_ID:
+ 		case RK817_ID:
++			/* Same constraint as rk808_power_off: may sleep. */
+ 			ret = devm_register_sys_off_handler(dev,
+-							    SYS_OFF_MODE_RESTART, SYS_OFF_PRIO_HIGH,
++							    SYS_OFF_MODE_RESTART_PREPARE, SYS_OFF_PRIO_HIGH,
+ 							    &rk808_restart, rk808);
+ 			if (ret)
+ 				dev_warn(dev, "failed to register rst handler, %d\n", ret);
+--- a/drivers/power/supply/bq25890_charger.c
++++ b/drivers/power/supply/bq25890_charger.c
+@@ -112,6 +112,12 @@
+ 	struct power_supply_desc desc;
+ 	char name[28]; /* "bq25890-charger-%d" */
+ 	int id;
++	int last_temp;
++
++	const char *supplier_name;
++	struct notifier_block psy_nb;
++	struct delayed_work iinlim_work;
++	int iinlim_tries;
+ 
+ 	struct usb_phy *usb_phy;
+ 	struct notifier_block usb_nb;
+@@ -577,8 +583,12 @@
+ 		if (ret < 0)
+ 			return ret;
+ 
+-		/* converted_val = ADC_val * 50mA (table 10.3.19) */
+-		val->intval = ret * -50000;
++		/*
++		 * converted_val = ADC_val * 50mA (table 10.3.19).  The ADC
++		 * reports the current flowing into the battery, so the value is
++		 * positive while charging, as current_now documents.
++		 */
++		val->intval = ret * 50000;
+ 		break;
+ 
+ 	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT:	/* I_BAT user limit */
+@@ -671,8 +681,23 @@
+ 		if (ret < 0)
+ 			return ret;
+ 
++		/*
++		 * TS_ADC reads 0 both after power-on reset and while the ADC is
++		 * being restarted (CONV_RATE is toggled when VBUS disappears
++		 * during a PD voltage transition).  The lookup table maps 0 to
++		 * 85.0 C, which is above the 68.0 C threshold at which
++		 * BatteryService powers the device off (shutdown,thermal,battery),
++		 * so a single bogus sample would switch the board off.  Ignore
++		 * 0 and keep reporting the last valid reading instead.
++		 */
++		if (ret == 0) {
++			val->intval = bq->last_temp;
++			break;
++		}
++
+ 		/* convert TS percentage into rough temperature */
+ 		val->intval = bq25890_find_val(ret, TBL_TSPCT);
++		bq->last_temp = val->intval;
+ 		break;
+ 
+ 	default:
+@@ -740,26 +765,128 @@
+ 	return bq25890_find_idx(iinlim_ua, TBL_IINLIM);
+ }
+ 
+-/* On the BQ25892 try to get charger-type info from our supplier */
+-static void bq25890_charger_external_power_changed(struct power_supply *psy)
++/*
++ * Program the input current limit from what the supply feeding the charger
++ * can deliver.  After reset the chip limits its input to 500 mA, which is not
++ * even enough to run the system, let alone charge the battery.  All chip
++ * variants share the same IINLIM register, so this applies to every version;
++ * the Type-C port controller (tcpm-source-psy-*) knows the negotiated current
++ * and reports it as CURRENT_MAX.
++ */
++#define BQ25890_IINLIM_TRIES	10
++
++static int bq25890_set_input_current_limit(struct bq25890_device *bq, int ua)
+ {
+-	struct bq25890_device *bq = power_supply_get_drvdata(psy);
+-	union power_supply_propval val;
+-	int input_current_limit, ret;
++	u8 idx = bq25890_charger_get_scaled_iinlim_regval(bq, ua);
++	int cur, ret;
+ 
+-	if (bq->chip_version != BQ25892)
+-		return;
++	cur = bq25890_field_read(bq, F_IINLIM);
++	if (cur < 0)
++		return cur;
++	if (cur == idx)
++		return 0;
++
++	ret = bq25890_field_write(bq, F_IINLIM, idx);
++	if (ret < 0) {
++		dev_warn(bq->dev, "cannot set input current limit to %d uA: %d\n",
++			 ua, ret);
++		return ret;
++	}
++	dev_info(bq->dev, "input current limit set to %d uA\n", ua);
++	return 0;
++}
++
++static int bq25890_set_charge_current(struct bq25890_device *bq, int ua)
++{
++	u8 idx;
++	int cur, ret;
+ 
+-	ret = power_supply_get_property_from_supplier(psy,
++	/* Cap the battery current like the BSP driver does (3.008 A). */
++	ua = clamp(ua, 0, 3008000);
++	idx = bq25890_find_idx(ua, TBL_ICHG);
++
++	cur = bq25890_field_read(bq, F_ICHG);
++	if (cur < 0)
++		return cur;
++	if (cur == idx)
++		return 0;
++
++	ret = bq25890_field_write(bq, F_ICHG, idx);
++	if (ret < 0) {
++		dev_warn(bq->dev, "cannot set charge current to %d uA: %d\n",
++			 ua, ret);
++		return ret;
++	}
++	dev_info(bq->dev, "charge current set to %d uA\n",
++		 bq25890_find_val(idx, TBL_ICHG));
++	return 0;
++}
++
++static int bq25890_set_vindpm_offset(struct bq25890_device *bq, int vbus_uv)
++{
++	int vol_limit, ofs, cur, ret;
++
++	/*
++	 * Same scaling as the BSP driver's bq25890_set_pd_param(): leave
++	 * enough headroom below the negotiated VBUS so the input current is
++	 * reduced before the adapter collapses, halved for the higher fixed
++	 * PDOs (9 V / 12 V).
++	 */
++	vol_limit = max(vbus_uv, 5000000) - 1280000 - 3200000;
++	if (vbus_uv > 6000000)
++		vol_limit /= 2;
++	ofs = clamp((vol_limit - 100000) / 100000, 0, 30);
++
++	cur = bq25890_field_read(bq, F_VINDPM_OFS);
++	if (cur < 0)
++		return cur;
++	if (cur == ofs)
++		return 0;
++
++	ret = bq25890_field_write(bq, F_VINDPM_OFS, ofs);
++	if (ret < 0) {
++		dev_warn(bq->dev, "cannot set VINDPM offset to %d: %d\n", ofs,
++			 ret);
++		return ret;
++	}
++	dev_info(bq->dev, "vindpm offset set to %d (vbus %d uV)\n", ofs, vbus_uv);
++	return 0;
++}
++
++static int bq25890_update_input_current_limit(struct bq25890_device *bq)
++{
++	union power_supply_propval val;
++	int input_current_limit, usb_type, vbus = 5000000, ret;
++
++	ret = power_supply_get_property_from_supplier(bq->charger,
+ 						      POWER_SUPPLY_PROP_USB_TYPE,
+ 						      &val);
+ 	if (ret)
+-		return;
++		return ret;
+ 
+-	switch (val.intval) {
++	usb_type = val.intval;
++	switch (usb_type) {
++	case POWER_SUPPLY_USB_TYPE_PD:
++	case POWER_SUPPLY_USB_TYPE_PD_DRP:
++	case POWER_SUPPLY_USB_TYPE_PD_PPS:
++	case POWER_SUPPLY_USB_TYPE_C:
++		/* Use the current the Type-C port controller negotiated. */
++		ret = power_supply_get_property_from_supplier(bq->charger,
++							      POWER_SUPPLY_PROP_CURRENT_MAX,
++							      &val);
++		if (ret)
++			return ret;
++		input_current_limit = val.intval > 0 ? val.intval : 500000;
++		/* And the voltage of the active contract for VINDPM. */
++		ret = power_supply_get_property_from_supplier(bq->charger,
++							      POWER_SUPPLY_PROP_VOLTAGE_NOW,
++							      &val);
++		if (!ret && val.intval > 0)
++			vbus = val.intval;
++		break;
+ 	case POWER_SUPPLY_USB_TYPE_DCP:
+-		input_current_limit = bq25890_charger_get_scaled_iinlim_regval(bq, 2000000);
+-		if (bq->pump_express_vbus_max) {
++		input_current_limit = 2000000;
++		if (bq->chip_version == BQ25892 && bq->pump_express_vbus_max) {
+ 			queue_delayed_work(system_power_efficient_wq,
+ 					   &bq->pump_express_work,
+ 					   PUMP_EXPRESS_START_DELAY);
+@@ -767,14 +894,83 @@
+ 		break;
+ 	case POWER_SUPPLY_USB_TYPE_CDP:
+ 	case POWER_SUPPLY_USB_TYPE_ACA:
+-		input_current_limit = bq25890_charger_get_scaled_iinlim_regval(bq, 1500000);
++		input_current_limit = 1500000;
+ 		break;
+ 	case POWER_SUPPLY_USB_TYPE_SDP:
+ 	default:
+-		input_current_limit = bq25890_charger_get_scaled_iinlim_regval(bq, 500000);
++		input_current_limit = 500000;
++		break;
+ 	}
+ 
+-	bq25890_field_write(bq, F_IINLIM, input_current_limit);
++	ret = bq25890_set_input_current_limit(bq, input_current_limit);
++	if (ret)
++		return ret;
++
++	/*
++	 * Like the BSP driver, scale the battery charge current with the
++	 * negotiated input current (that is how a 3 A PD contract gets 3 A
++	 * into the battery instead of the 1.6 A default from the DT) and
++	 * adjust VINDPM for the contract voltage.
++	 */
++	bq25890_set_charge_current(bq, input_current_limit);
++	bq25890_set_vindpm_offset(bq, vbus);
++
++	return 0;
++}
++
++/*
++ * The charger's input register does not survive a cable replug and the
++ * Type-C port controller only reports the negotiated current after it has
++ * finished the PD contract, so the limit has to be re-applied a bit after a
++ * plug and whenever the supplier changes its mind.  Retry for a few seconds
++ * after a plug; writes only happen when the value actually changes.
++ */
++static void bq25890_iinlim_work_fn(struct work_struct *work)
++{
++	struct bq25890_device *bq =
++		container_of(to_delayed_work(work), struct bq25890_device,
++			     iinlim_work);
++	int ret;
++
++	ret = bq25890_update_input_current_limit(bq);
++	if (ret < 0)
++		dev_info(bq->dev, "cannot update input current limit: %d\n", ret);
++
++	if (bq->state.online && bq->iinlim_tries < BQ25890_IINLIM_TRIES) {
++		bq->iinlim_tries++;
++		queue_delayed_work(system_power_efficient_wq, &bq->iinlim_work,
++				   msecs_to_jiffies(500));
++	}
++}
++
++static int bq25890_psy_notifier_call(struct notifier_block *nb,
++				     unsigned long val, void *v)
++{
++	struct bq25890_device *bq =
++		container_of(nb, struct bq25890_device, psy_nb);
++	struct power_supply *psy = v;
++
++	if (val != PSY_EVENT_PROP_CHANGED)
++		return NOTIFY_OK;
++
++	/* Only the supplier (the Type-C port controller) is of interest. */
++	if (bq->supplier_name && psy && psy->desc && psy->desc->name &&
++	    strcmp(psy->desc->name, bq->supplier_name))
++		return NOTIFY_OK;
++
++	bq->iinlim_tries = 0;
++	mod_delayed_work(system_power_efficient_wq, &bq->iinlim_work,
++			 msecs_to_jiffies(50));
++	return NOTIFY_OK;
++}
++
++static void bq25890_charger_external_power_changed(struct power_supply *psy)
++{
++	struct bq25890_device *bq = power_supply_get_drvdata(psy);
++
++	if (bq25890_update_input_current_limit(bq))
++		return;
++
+ 	power_supply_changed(psy);
+ }
+ 
+@@ -851,6 +1047,12 @@
+ 	bq->state = new_state;
+ 	power_supply_changed(bq->charger);
+ 
++	if (new_state.online) {
++		bq->iinlim_tries = 0;
++		mod_delayed_work(system_power_efficient_wq, &bq->iinlim_work,
++				 msecs_to_jiffies(200));
++	}
++
+ 	return IRQ_HANDLED;
+ error:
+ 	dev_err(bq->dev, "Error communicating with the chip: %pe\n",
+@@ -1034,6 +1236,7 @@
+ 	bq->desc = bq25890_power_supply_desc;
+ 	bq->desc.name = bq->name;
+ 
++	psy_cfg.fwnode = dev_fwnode(bq->dev);
+ 	psy_cfg.supplied_to = bq25890_charger_supplied_to;
+ 	psy_cfg.num_supplicants = ARRAY_SIZE(bq25890_charger_supplied_to);
+ 
+@@ -1397,6 +1600,29 @@
+ 	bq->secondary_chrg = NULL;
+ }
+ 
++static int bq25890_parse_supplier(struct bq25890_device *bq)
++{
++	const char **names;
++	int n, ret;
++
++	/* The name of the supply feeding the charger, if given by name. */
++	n = device_property_string_array_count(bq->dev, "supplied-from");
++	if (n <= 0)
++		return 0;
++
++	names = devm_kcalloc(bq->dev, n, sizeof(*names), GFP_KERNEL);
++	if (!names)
++		return -ENOMEM;
++
++	ret = device_property_read_string_array(bq->dev, "supplied-from",
++						names, n);
++	if (ret < 0)
++		return ret;
++
++	bq->supplier_name = names[0];
++	return 0;
++}
++
+ static int bq25890_fw_probe(struct bq25890_device *bq)
+ {
+ 	int ret;
+@@ -1404,6 +1630,10 @@
+ 	const char *str;
+ 	u32 val;
+ 
++	ret = bq25890_parse_supplier(bq);
++	if (ret < 0)
++		return ret;
++
+ 	ret = device_property_read_string(bq->dev, "linux,secondary-charger-name", &str);
+ 	if (ret == 0) {
+ 		bq->secondary_chrg = power_supply_get_by_name(str);
+@@ -1450,6 +1680,9 @@
+ {
+ 	struct bq25890_device *bq = data;
+ 
++	if (bq->psy_nb.notifier_call)
++		power_supply_unreg_notifier(&bq->psy_nb);
++	cancel_delayed_work_sync(&bq->iinlim_work);
+ 	cancel_delayed_work_sync(&bq->pump_express_work);
+ 
+ 	if (bq->id >= 0) {
+@@ -1472,9 +1705,12 @@
+ 	bq->client = client;
+ 	bq->dev = dev;
+ 	bq->id = -1;
++	/* last known good temperature, tenths of a degree */
++	bq->last_temp = 250;
+ 
+ 	mutex_init(&bq->lock);
+ 	INIT_DELAYED_WORK(&bq->pump_express_work, bq25890_pump_express_work);
++	INIT_DELAYED_WORK(&bq->iinlim_work, bq25890_iinlim_work_fn);
+ 
+ 	bq->rmap = devm_regmap_init_i2c(client, &bq25890_regmap_config);
+ 	if (IS_ERR(bq->rmap))
+@@ -1538,6 +1774,22 @@
+ 	if (ret)
+ 		return ret;
+ 
++	bq->psy_nb.notifier_call = bq25890_psy_notifier_call;
++	ret = power_supply_reg_notifier(&bq->psy_nb);
++	if (ret)
++		return dev_err_probe(dev, ret, "registering power supply notifier\n");
++
++	/*
++	 * Apply the input current limit for a supply that may already be
++	 * connected at probe time.  bq25890 probes before the Type-C port
++	 * controller (which depends on our OTG regulator), so the first
++	 * attempts may find no supplier; the delayed work retries and the
++	 * notifier reacts to the contract changes.
++	 */
++	bq->iinlim_tries = 0;
++	queue_delayed_work(system_power_efficient_wq, &bq->iinlim_work,
++			   msecs_to_jiffies(200));
++
+ 	if (!IS_ERR_OR_NULL(bq->usb_phy)) {
+ 		INIT_WORK(&bq->usb_work, bq25890_usb_work);
+ 		bq->usb_nb.notifier_call = bq25890_usb_notifier;
+--- a/drivers/power/supply/cw2015_battery.c
++++ b/drivers/power/supply/cw2015_battery.c
+@@ -514,7 +514,27 @@
+ 		val->intval = val->intval * cw_bat->soc / 100;
+ 		break;
+ 
+-	case POWER_SUPPLY_PROP_CURRENT_NOW:
++	case POWER_SUPPLY_PROP_CURRENT_NOW: {
++		union power_supply_propval chg_val;
++		int ret;
++
++		/*
++		 * The CW2015 only measures voltage and state of charge; it has
++		 * no current sense of its own.  While charging report the
++		 * battery current measured by the charger feeding this supply
++		 * (the BQ25890's ADC), otherwise the framework and battery apps
++		 * see a charging current of 0.  The estimate below only works
++		 * while discharging, where it is kept as a fallback.
++		 */
++		if (cw_bat->status == POWER_SUPPLY_STATUS_CHARGING) {
++			ret = power_supply_get_property_from_supplier(
++				psy, POWER_SUPPLY_PROP_CURRENT_NOW, &chg_val);
++			if (!ret) {
++				val->intval = chg_val.intval;
++				break;
++			}
++		}
++
+ 		if (cw_battery_valid_time_to_empty(cw_bat) &&
+ 		    cw_bat->battery->charge_full_design_uah > 0) {
+ 			/* calculate remaining capacity */
+@@ -528,6 +548,7 @@
+ 		}
+ 
+ 		break;
++	}
+ 
+ 	default:
+ 		break;

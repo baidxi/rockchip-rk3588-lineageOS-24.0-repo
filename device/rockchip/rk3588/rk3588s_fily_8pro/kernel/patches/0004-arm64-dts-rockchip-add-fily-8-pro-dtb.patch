@@ -1,0 +1,18 @@
+From: LineageOS Rockchip port
+Subject: [PATCH] arm64: dts: rockchip: build the rk3588s-fily-8-pro dtb
+
+The board dts itself lives in
+device/rockchip/rk3588/rk3588s_fily_8pro/kernel/rk3588s-fily-8pro.dts and
+is symlinked into the kernel tree by prepare_kernel.sh.  Only its Makefile
+entry is part of this patch.
+---
+--- a/arch/arm64/boot/dts/rockchip/Makefile
++++ b/arch/arm64/boot/dts/rockchip/Makefile
+@@ -195,6 +195,7 @@
+ dtb-$(CONFIG_ARCH_ROCKCHIP) += rk3588s-coolpi-4b.dtb
+ dtb-$(CONFIG_ARCH_ROCKCHIP) += rk3588s-evb1-v10.dtb
+ dtb-$(CONFIG_ARCH_ROCKCHIP) += rk3588s-gameforce-ace.dtb
++dtb-$(CONFIG_ARCH_ROCKCHIP) += rk3588s-fily-8pro.dtb
+ dtb-$(CONFIG_ARCH_ROCKCHIP) += rk3588s-indiedroid-nova.dtb
+ dtb-$(CONFIG_ARCH_ROCKCHIP) += rk3588s-khadas-edge2.dtb
+ dtb-$(CONFIG_ARCH_ROCKCHIP) += rk3588s-nanopi-r6s.dtb

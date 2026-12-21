@@ -1,0 +1,11 @@
+# The Rockchip sensors HAL (hardware/rockchip/sensors) reads the MPU6500 and
+# MMA7660 IIO devices, whose sysfs attributes are labelled sysfs_iio in
+# genfs_contexts, and the symlinks under /sys/bus/iio/devices.
+type sysfs_iio, fs_type, sysfs_type;
+
+allow hal_sensors_default sysfs:dir r_dir_perms;
+allow hal_sensors_default sysfs:lnk_file read;
+
+allow hal_sensors_default sysfs_iio:dir r_dir_perms;
+allow hal_sensors_default sysfs_iio:lnk_file read;
+allow hal_sensors_default sysfs_iio:file r_file_perms;

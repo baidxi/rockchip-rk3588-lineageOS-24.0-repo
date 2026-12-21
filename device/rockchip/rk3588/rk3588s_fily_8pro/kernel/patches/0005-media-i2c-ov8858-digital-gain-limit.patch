@@ -1,0 +1,29 @@
+From: LineageOS Rockchip port
+Subject: [PATCH] media: i2c: ov8858: limit the digital gain to what the register holds
+
+The OV8858's digital gain register (0x350a/0x350b, 1/2048 steps) has 12
+bits: 0x1000 and above wrap on the Fily 8 Pro's module, so 2x gives gain
+0, a black frame, and 2.5x gives 0.5x.  The driver's control is in 1/512
+steps and advertises up to 0x3fff, so an exposure control asking for 2x
+or more gets a darker picture instead of a brighter one.  Measured on
+the board on 2026-12-20 with the registers written by hand while the
+sensor streamed: 0x0ff0 is taken, 0x1000 reads back 0.
+---
+--- a/drivers/media/i2c/ov8858.c	2026-12-20 21:00:54.023014347 +0800
++++ b/drivers/media/i2c/ov8858.c	2026-12-20 21:00:54.023101771 +0800
+@@ -64,7 +64,14 @@
+ #define OV8858_LONG_DIGIGAIN_L_MASK	0x3f
+ #define OV8858_LONG_DIGIGAIN_H_SHIFT	2
+ #define OV8858_LONG_DIGIGAIN_MIN	0x0
+-#define OV8858_LONG_DIGIGAIN_MAX	0x3fff
++/*
++ * The digital gain register (0x350a/0x350b, 1/2048 steps) is 12 bits:
++ * 0x1000 and above wrap there (2x gives gain 0, a black frame; 2.5x
++ * gives 0.5x).  The control is 1/512 steps, so 0x400 is the register's
++ * 0x1000.  Measured on the board, 2026-12-20, with the registers
++ * written by hand while the sensor streamed.
++ */
++#define OV8858_LONG_DIGIGAIN_MAX	0x3ff
+ #define OV8858_LONG_DIGIGAIN_STEP	1
+ #define OV8858_LONG_DIGIGAIN_DEFAULT	0x200
+ 

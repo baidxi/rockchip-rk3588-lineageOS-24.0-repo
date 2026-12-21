@@ -1,0 +1,25 @@
+# The devfreq device of the GPU (panthor at gpu@fb000000 on RK3588), which the
+# power HAL limits.
+genfscon sysfs /devices/platform/fb000000.gpu/devfreq u:object_r:sysfs_devfreq:s0
+
+# The power supplies the health HAL reads (hardware/rockchip/health): the
+# CW2015 fuel gauge at i2c-6 0x62, the BQ25890 charger at i2c-6 0x6a and the
+# FUSB302/TCPM Type-C port at i2c-6 0x22.  Platform hal_health.te allows the
+# health domain to read sysfs_batteryinfo; the /class entries are the symlinks
+# BatteryMonitor scans, the /devices paths are the files they resolve to.
+genfscon sysfs /class/power_supply u:object_r:sysfs_batteryinfo:s0
+genfscon sysfs /devices/platform/fec80000.i2c/i2c-6/6-0062/power_supply u:object_r:sysfs_batteryinfo:s0
+genfscon sysfs /devices/platform/fec80000.i2c/i2c-6/6-006a/power_supply u:object_r:sysfs_batteryinfo:s0
+genfscon sysfs /devices/platform/fec80000.i2c/i2c-6/6-0022/power_supply u:object_r:sysfs_batteryinfo:s0
+
+# The panel backlight: the pwm-backlight device of the board (device tree node
+# "backlight"), which the lights HAL reports as LightType::BACKLIGHT and the
+# HWC3 service dims through SurfaceControl.  The /class entry is the symlink
+# directory, the /devices path is what its files resolve to.
+genfscon sysfs /class/backlight u:object_r:sysfs_backlight:s0
+genfscon sysfs /devices/platform/backlight/backlight/backlight u:object_r:sysfs_backlight:s0
+
+# The MPU6500 IMU (i2c-3 0x68) and MMA7660 accelerometer (i2c-3 0x4c), whose
+# IIO devices the sensors HAL reads.  i2c3 is i2c@feab0000 (i2c3m1 pins); the
+# IIO devices are created below the two i2c client devices.
+genfscon sysfs /devices/platform/feab0000.i2c/i2c-3 u:object_r:sysfs_iio:s0

@@ -1,0 +1,99 @@
+diff --git a/quickstep/src/com/android/launcher3/taskbar/TaskbarActivityContext.java b/quickstep/src/com/android/launcher3/taskbar/TaskbarActivityContext.java
+index d5ddae9008..4fe53d4377 100644
+--- a/quickstep/src/com/android/launcher3/taskbar/TaskbarActivityContext.java
++++ b/quickstep/src/com/android/launcher3/taskbar/TaskbarActivityContext.java
+@@ -298,6 +298,9 @@ public class TaskbarActivityContext extends BaseTaskbarContext {
+     private final boolean mIsNavBarKidsMode;
+     private final boolean mIsTaskbarEnabled;
+     private final boolean mIsNavbarHintEnabled;
++    // Whether this taskbar is a navigation bar only, see isPhoneMode(); it is read once,
++    // because the taskbar is recreated when what it depends on changes.
++    private @Nullable Boolean mPhoneMode;
+ 
+     private boolean mIsDestroyed = false;
+ 
+@@ -715,9 +718,22 @@ public class TaskbarActivityContext extends BaseTaskbarContext {
+      * single window for taskbar and navbar.
+      */
+     public boolean isPhoneMode() {
++        if (mPhoneMode == null) {
++            mPhoneMode = computePhoneMode();
++        }
++        return mPhoneMode;
++    }
++
++    private boolean computePhoneMode() {
+         if (mDeviceProfile.getDeviceProperties().getTaskbarConfiguration().isTaskbarPresent() &&
+                 !isTaskbarEnabled()) {
+-            return true;
++            // LineageOS: the taskbar is switched off, but it still shows while apps are
++            // windowed on the desktop of this display: that is how another app is started in
++            // a window.  The desk state is asked of the visibility controller directly (this
++            // runs before the controllers of this context exist), and TaskbarManagerImpl
++            // recreates the taskbar when the desk comes or goes.
++            return !DesktopVisibilityController.INSTANCE.get(this)
++                    .isInDesktopMode(getDisplayId());
+         }
+         return isDeviceProfileForPhoneMode(mDeviceProfile);
+     }
+diff --git a/quickstep/src/com/android/launcher3/taskbar/TaskbarManagerImpl.java b/quickstep/src/com/android/launcher3/taskbar/TaskbarManagerImpl.java
+index d407b0b86d..020cb7a2dc 100644
+--- a/quickstep/src/com/android/launcher3/taskbar/TaskbarManagerImpl.java
++++ b/quickstep/src/com/android/launcher3/taskbar/TaskbarManagerImpl.java
+@@ -182,7 +182,15 @@ public class TaskbarManagerImpl {
+                     getTaskbarUiThread().execute(() -> {
+                         DesktopVisibilityController visibilityController =
+                                 DesktopVisibilityController.INSTANCE.get(mBaseContext);
+-                        if (getCurrentActivityContext() != null
++                        // LineageOS: with the taskbar switched off, the taskbar is a plain
++                        // navigation bar unless a desk is active, so one created before the desk
++                        // was known needs this whether or not the launcher activity exists.
++                        boolean[] taskbarSwitchedOff = {false};
++                        mResources.forEach(resource -> {
++                            TaskbarActivityContext taskbar = resource.getTaskbar();
++                            taskbarSwitchedOff[0] |= taskbar != null && !taskbar.isTaskbarEnabled();
++                        });
++                        if ((getCurrentActivityContext() != null || taskbarSwitchedOff[0])
+                                 && visibilityController.isInDesktopMode(mPrimaryDisplayId)) {
+                             // Taskbar started in desktop mode. Until this callback is invoked,
+                             // Taskbar assumes that it isn't in desktop mode, so it now needs to be
+@@ -223,7 +231,12 @@ public class TaskbarManagerImpl {
+                                 /* fromInit= */ false);
+ 
+                         // Only Handles Special Exit Cases for Desktop Mode Taskbar Recreation.
+-                        if (!taskbarActivityContext.showDesktopTaskbarForFreeformDisplay()) {
++                        // LineageOS: with the taskbar switched off it is shown only while a desk
++                        // is active (apps windowed on the desktop), and what it looks like is
++                        // fixed when it is created, so it is recreated when the desk comes or
++                        // goes as well.
++                        if (!taskbarActivityContext.showDesktopTaskbarForFreeformDisplay()
++                                || !taskbarActivityContext.isTaskbarEnabled()) {
+                             int recreateDuration = taskbarActivityContext.getResources().getInteger(
+                                     R.integer.to_desktop_animation_duration_ms);
+                             AnimatorSet animatorSet = taskbarActivityContext.onDestroyAnimation(
+diff --git a/src/com/android/launcher3/dagger/SettingsModule.kt b/src/com/android/launcher3/dagger/SettingsModule.kt
+index 47b34b4ada..ed210ade44 100644
+--- a/src/com/android/launcher3/dagger/SettingsModule.kt
++++ b/src/com/android/launcher3/dagger/SettingsModule.kt
+@@ -17,7 +17,6 @@
+ package com.android.launcher3.dagger
+ 
+ import android.net.Uri
+-import com.android.launcher3.taskbar.TaskbarManagerImpl.ENABLE_TASKBAR_URI
+ import com.android.launcher3.taskbar.TaskbarManagerImpl.NAVIGATION_BAR_HINT_URI
+ import com.android.launcher3.util.SettingsCache.NOTIFICATION_BADGING_URI
+ import com.android.launcher3.util.SettingsCache.TOUCHPAD_NATURAL_SCROLLING
+@@ -28,10 +27,9 @@ import javax.inject.Named
+ 
+ @Module
+ object SettingsModule {
+-    @Provides
+-    @IntoSet
+-    @Named("SETTINGS_ENABLED_BY_DEFAULT")
+-    fun provideEnableTaskbarDefaults(): Uri = ENABLE_TASKBAR_URI
++    // LineageOS's taskbar switch (Settings.System "enable_taskbar") is off unless the user
++    // turns the taskbar on: the taskbar then shows only while apps are windowed on the
++    // desktop (TaskbarActivityContext.isPhoneMode()), instead of all the time.
+ 
+     @Provides
+     @IntoSet

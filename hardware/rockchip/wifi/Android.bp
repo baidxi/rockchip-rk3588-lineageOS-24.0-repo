@@ -1,0 +1,51 @@
+//
+// Copyright (C) 2026 The LineageOS Project
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//      http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+//
+
+package {
+    default_applicable_licenses: ["hardware_rockchip_wifi_license"],
+}
+
+license {
+    name: "hardware_rockchip_wifi_license",
+    visibility: [":__subpackages__"],
+    license_kinds: [
+        "SPDX-license-identifier-Apache-2.0",
+    ],
+    license_text: ["LICENSE"],
+}
+
+// Vendor legacy WiFi HAL for the mainline brcmfmac driver of the AP6275P
+// (BCM43752) on the RK3588S Fily 8 Pro.  The AIDL IWifi HAL in aidl/ links
+// this library and installs its function table directly; the framework only
+// needs it to describe the existing wlan0 interface, since scanning,
+// association and key management are done by wificond and wpa_supplicant
+// over nl80211.
+cc_library_static {
+    name: "libwifi-hal-rockchip",
+    proprietary: true,
+    compile_multilib: "first",
+    srcs: ["hal/wifi_hal_rockchip.cpp"],
+    cflags: [
+        "-Wall",
+        "-Werror",
+        "-Wextra",
+    ],
+    header_libs: ["wifi_legacy_headers"],
+    shared_libs: [
+        "libbase",
+        "liblog",
+    ],
+}

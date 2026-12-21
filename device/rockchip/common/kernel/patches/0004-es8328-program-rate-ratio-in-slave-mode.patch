@@ -1,0 +1,59 @@
+From: LineageOS Rockchip port
+Subject: [PATCH] ASoC: es8328: program the sample-rate ratio in slave mode too
+
+The Rockchip ES8323/ES8388 driver always programs DACCONTROL2 and
+ADCCONTROL5 with the MCLK/LRCK ratio coefficient.  The mainline es8328
+driver only writes it when the codec is the clock provider and sets the
+rate field to 0 in slave mode (which selects the 96 kHz internal rate).
+On the Fily 8 Pro (CPU is bit/frame clock master, ES8388 is slave at
+12.288 MHz / 48 kHz) that leaves the codec's DAC/ADC internal clocking at
+the wrong rate: playback is silent and capture returns all 0xffff.
+
+Use the ratio table whenever set_sysclk provided one, regardless of the
+codec's clock-provider role; keep returning -EINVAL for unsupported rates
+only when the codec provides the clocks (in slave mode the CPU master owns
+the rate).
+---
+--- a/sound/soc/codecs/es8328.c
++++ b/sound/soc/codecs/es8328.c
+@@ -481,24 +481,32 @@
+ 	else
+ 		reg = ES8328_ADCCONTROL5;
+ 
+-	if (es8328->provider) {
+-		if (!es8328->sysclk_constraints) {
+-			dev_err(component->dev, "No MCLK configured\n");
+-			return -EINVAL;
+-		}
+-
++	if (es8328->sysclk_constraints) {
+ 		for (i = 0; i < es8328->sysclk_constraints->count; i++)
+ 			if (es8328->sysclk_constraints->list[i] ==
+ 			    params_rate(params))
+ 				break;
+ 
+-		if (i == es8328->sysclk_constraints->count) {
++		/*
++		 * The sample rate ratio must be programmed even when the
++		 * codec is the bit/frame clock consumer (slave).  Rockchip's
++		 * ES8323/ES8388 board driver always writes it; leaving
++		 * DACCONTROL2/ADCCONTROL5 at 0 selects the wrong internal
++		 * filter rate and produces no audio and all-ones capture.
++		 */
++		if (i < es8328->sysclk_constraints->count) {
++			ratio = es8328->mclk_ratios[i];
++		} else if (es8328->provider) {
+ 			dev_err(component->dev,
+ 				"LRCLK %d unsupported with current clock\n",
+ 				params_rate(params));
+ 			return -EINVAL;
++		} else {
++			ratio = 0;
+ 		}
+-		ratio = es8328->mclk_ratios[i];
++	} else if (es8328->provider) {
++		dev_err(component->dev, "No MCLK configured\n");
++		return -EINVAL;
+ 	} else {
+ 		ratio = 0;
+ 		es8328->mclkdiv2 = 0;

@@ -1,0 +1,8 @@
+# The AIDL Bluetooth HCI HAL (hardware/rockchip/bluetooth) drives the
+# AP6275P/BCM43752 controller through the kernel HCI user channel on hci0 and
+# toggles its power through /dev/rfkill.  The platform's
+# hal_bluetooth_default.te only covers bt_device, and leaves /dev/rfkill with
+# the generic device label.
+type rfkill_device, dev_type;
+
+allow hal_bluetooth_default rfkill_device:chr_file rw_file_perms;

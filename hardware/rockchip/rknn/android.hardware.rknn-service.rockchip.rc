@@ -1,0 +1,9 @@
+service vendor.rknn-hal-rockchip /vendor/bin/hw/android.hardware.rknn-service.rockchip
+    class hal
+    user system
+    # /dev/dri/renderD129 is root:graphics 0666; the group makes it explicit.
+    group graphics
+    interface aidl rockchip.rknn.IRknn/default
+    # Bring-up: send the service's stdout/stderr to the kernel log so that
+    # linker errors and libbase CHECK failures show on the serial console.
+    stdio_to_kmsg

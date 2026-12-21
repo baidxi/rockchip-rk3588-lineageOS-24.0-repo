@@ -1,0 +1,16 @@
+# The Rockchip HWC3 service (hardware/rockchip/hwcomposer) drives the display
+# card of rockchip-drm, follows hotplug over uevent and dims the panel
+# backlight through sysfs. The GPU render node keeps the gpu_device label.
+type rockchip_drm_device, dev_type;
+
+allow hal_graphics_composer_default rockchip_drm_device:chr_file rw_file_perms;
+allow hal_graphics_composer_default self:netlink_kobject_uevent_socket create_socket_perms_no_ioctl;
+# SurfaceFlinger sends the display brightness to HWC3, which reads the
+# pwm-backlight limits and writes brightness / bl_power under
+# /sys/class/backlight/ (sysfs_backlight in hal_light_default.te).
+allow hal_graphics_composer_default sysfs:dir r_dir_perms;
+allow hal_graphics_composer_default sysfs:lnk_file read;
+allow hal_graphics_composer_default sysfs:file rw_file_perms;
+allow hal_graphics_composer_default sysfs_backlight:dir r_dir_perms;
+allow hal_graphics_composer_default sysfs_backlight:lnk_file read;
+allow hal_graphics_composer_default sysfs_backlight:file rw_file_perms;

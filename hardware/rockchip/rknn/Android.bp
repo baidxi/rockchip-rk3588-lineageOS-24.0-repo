@@ -1,0 +1,60 @@
+//
+// Copyright (C) 2026 The LineageOS Project
+//
+// SPDX-License-Identifier: Apache-2.0
+//
+
+package {
+    default_applicable_licenses: ["hardware_rockchip_rknn_license"],
+}
+
+license {
+    name: "hardware_rockchip_rknn_license",
+    visibility: [":__subpackages__"],
+    license_kinds: [
+        "SPDX-license-identifier-Apache-2.0",
+    ],
+    license_text: ["LICENSE"],
+}
+
+// The RKNN AIDL HAL of the Rockchip boards: exposes the independent runtime
+// (vendor/rockchip/rknnrt, librknnrt.so) to applications through the
+// rockchip.rknn.IRknn/default binder service.  One IRknnContext object per
+// loaded model; the client side is the system library in client/
+// (librknnrt_shim, installed as /system/lib64/librknnrt.so) which keeps the
+// rknn_api.h ABI.
+//
+// The service runs as the system user; /dev/dri/renderD129 (the rknpu
+// render node) is mode 0666 root:graphics.
+cc_binary {
+    name: "android.hardware.rknn-service.rockchip",
+    relative_install_path: "hw",
+    vendor: true,
+
+    srcs: [
+        "RknnContext.cpp",
+        "RknnService.cpp",
+        "main.cpp",
+    ],
+    cflags: [
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-Wno-unused-parameter",
+    ],
+    local_include_dirs: ["."],
+    header_libs: ["librknn_api_headers"],
+
+    shared_libs: [
+        "librknnrt",
+        "libbase",
+        "libbinder_ndk",
+        "liblog",
+    ],
+    static_libs: [
+        "rockchip.rknn-V1-ndk",
+    ],
+
+    init_rc: ["android.hardware.rknn-service.rockchip.rc"],
+    vintf_fragments: ["android.hardware.rknn-service.rockchip.xml"],
+}

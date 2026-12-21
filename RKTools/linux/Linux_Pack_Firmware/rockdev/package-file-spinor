@@ -1,0 +1,8 @@
+# NAME	Relative path
+#
+##HWDEF	HWDEF
+package-file	package-file
+bootloader	Image/MiniLoaderAll.bin
+parameter	parameter-spinor.txt
+uboot	Image/uboot.img
+#recover-script recover-script

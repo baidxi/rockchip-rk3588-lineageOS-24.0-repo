@@ -1,0 +1,76 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+/*
+** Copyright (C) 2026, The LineageOS Project
+**
+** Licensed under the Apache License, Version 2.0 (the "License");
+** you may not use this file except in compliance with the License.
+** You may obtain a copy of the License at
+**
+**      http://www.apache.org/licenses/LICENSE-2.0
+**
+** Unless required by applicable law or agreed to in writing, software
+** distributed under the License is distributed on an "AS IS" BASIS,
+** WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+** See the License for the specific language governing permissions and
+** limitations under the License.
+*/
+-->
+
+<!-- These resources are around just to allow their values to be customized
+     for different hardware and product builds. -->
+<resources xmlns:xliff="urn:oasis:names:tc:xliff:document:1.2">
+    <!-- The hall switch of the flip cover is the lid switch (gpio-keys in the
+         board dts).  Closing the cover puts the device to sleep and opening it
+         wakes it up, as the stock firmware's hall-mh248 driver did.  This is
+         the default of Settings.Global.LID_BEHAVIOR, which the settings
+         provider stores on first boot. -->
+    <bool name="config_lidControlsSleep">true</bool>
+
+    <!-- The device has a navigation bar.  AOSP's default is false (devices are
+         expected to set it): with it false the window manager reports no
+         navigation bar, SystemUI tells the launcher that the navigation bar is
+         disabled (SYSUI_STATE_NAVIGATION_BAR_DISABLED) and Launcher3 never
+         creates its taskbar, so an app windowed on the desktop had no taskbar
+         to start another one from.  With it true the launcher's taskbar is
+         the navigation bar: a gesture handle normally, and the taskbar with
+         its all apps button while apps are windowed (Launcher3 is changed to
+         show the taskbar only then, packages/apps/Launcher3). -->
+    <bool name="config_showNavigationBar">true</bool>
+
+    <!-- The panel's only mode is 60.09 Hz (160 MHz pixel clock over 1344 x 1981),
+         above the 60 Hz that AOSP allows SurfaceFlinger to render at by default
+         (DisplayModeDirector votes a render range of 0..60 Hz). That leaves the
+         rate divider 30.05 Hz as the highest one SurfaceFlinger may select, even
+         for touch boost and animations, so the whole UI ran at 30 fps. 61 is the
+         smallest integer above the mode; the resource is an integer, and the
+         next mode does not exist. -->
+    <integer name="config_defaultRefreshRate">61</integer>
+
+    <!-- The mainline kernel has no legacy /sys/class/android_usb node:
+         UsbDeviceManager gets the gadget connection state from
+         /sys/class/udc/<controller>/state (the UDC sysfs path the framework
+         already has for configfs gadgets). -->
+    <bool name="config_enableUdcSysfsUsbStateUpdate">true</bool>
+
+    <!-- Enable the per-app aspect ratio override (Settings > Apps > Aspect
+         ratio, and the full screen option in it).  The device is a tablet
+         (sw 901dp), so the display ignores orientation requests; an app that
+         asks for a fixed orientation is then letterboxed at that aspect ratio
+         instead of filling the screen (bilibili: a 750x1200 portrait window
+         centred in the 1920x1200 landscape display, 585 px black bars on both
+         sides).  With these enabled the user can set such an app to "Full
+         screen" (PackageManager.USER_MIN_ASPECT_RATIO_FULLSCREEN), which makes
+         AppCompatAspectRatioOverrides.shouldApplyUserFullscreenOverride()
+         ignore the app's fixed orientation, aspect ratio and resizability
+         (this is not blocked by an app's
+         PROPERTY_COMPAT_ALLOW_RESTRICTED_RESIZABILITY=true, as the system-wide
+         universal-resizable treatement is), so the app gets the full
+         1920x1200 window and relayouts for it.  The two resources are the
+         build-time flags of the device-config keys
+         enable_app_compat_aspect_ratio_user_settings and
+         enable_app_compat_user_aspect_ratio_fullscreen (SynchedDeviceConfig
+         returns false for a key whose build-time flag is off). -->
+    <bool name="config_appCompatUserAppAspectRatioSettingsIsEnabled">true</bool>
+    <bool name="config_appCompatUserAppAspectRatioFullscreenIsEnabled">true</bool>
+</resources>

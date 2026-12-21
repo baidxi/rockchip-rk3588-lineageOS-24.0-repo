@@ -1,0 +1,12 @@
+diff --git a/offload/hal/Android.bp b/offload/hal/Android.bp
+index 8951ecf870..6c0d033681 100644
+--- a/offload/hal/Android.bp
++++ b/offload/hal/Android.bp
+@@ -44,6 +44,7 @@ rust_ffi {
+     visibility: [
+         "//device/google/cuttlefish/guest/hals/bluetooth",
+         "//hardware/interfaces/bluetooth:__subpackages__",
++        "//hardware/rockchip:__subpackages__",
+         "//vendor:__subpackages__",
+     ],
+ }

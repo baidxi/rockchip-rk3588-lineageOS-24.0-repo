@@ -1,0 +1,44 @@
+diff --git a/bin/m b/bin/m
+index edcfce54b..3e6075294 100755
+--- a/bin/m
++++ b/bin/m
+@@ -19,6 +19,38 @@ source $(cd $(dirname $BASH_SOURCE) &> /dev/null && pwd)/../../make/shell_utils.
+ 
+ require_top
+ 
+-_wrap_build "$TOP/build/soong/soong_ui.bash" --build-mode --all-modules --dir="$(pwd)" "$@"
++# --force is a local extension; soong_ui and kati do not understand it, so take
++# it out of the argument list and hand it to the build through the environment.
++# device/rockchip/common/firmware.mk turns it into a rebuild of the firmware
++# component steps and the boot image (the component builds themselves stay
++# incremental: their out-of-tree build directories are kept).
++force_args=()
++force_rebuild=0
++for arg in "$@"; do
++    case "$arg" in
++        --force)
++            force_rebuild=1
++            ;;
++        *)
++            force_args+=("$arg")
++            ;;
++    esac
++done
++if [ "$force_rebuild" = 1 ]; then
++    export ROCKCHIP_FORCE_REBUILD=1
++    # firmware.mk makes the rockchip component stamps depend on this marker
++    # file when ROCKCHIP_FORCE_REBUILD is set; upping its timestamp is what
++    # makes ninja re-run those (incremental) component build steps.
++    _out_dir=${OUT_DIR:-out}
++    case "$_out_dir" in
++        /*) ;;
++        *) _out_dir="$TOP/$_out_dir" ;;
++    esac
++    for _marker_dir in "$_out_dir"/target/product/*/obj/ROCKCHIP; do
++        [ -d "$_marker_dir" ] && touch "$_marker_dir/.force"
++    done
++fi
++
++_wrap_build "$TOP/build/soong/soong_ui.bash" --build-mode --all-modules --dir="$(pwd)" ${force_args[@]+"${force_args[@]}"}
+ 
+ exit $?

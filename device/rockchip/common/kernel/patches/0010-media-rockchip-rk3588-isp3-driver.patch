@@ -1,0 +1,2951 @@
+From: LineageOS Rockchip port
+Subject: [PATCH] media: rockchip: add the RK3588 ISP driver (rkisp3)
+
+The RK3588 has two ISPs, and the camera HAL had to convert the raw
+frames of the sensors in software, which took a whole CPU core for a
+640x480 preview.  Mainline has no driver for this ISP generation
+(rkisp1 is the one of the px30, rk3399 and i.MX8MP) and the TRM does
+not document the ISP, so this driver was written after reading what the
+Rockchip vendor kernel programs; none of its code is here.
+
+What the driver does, per ISP:
+
+  * an ISP subdevice whose sink takes the sensor's raw frames as VICAP
+    hands them over and whose source pad feeds the video nodes;
+  * the mainpath video node: semi-planar YUV 4:2:0 (NV12, NV21 and
+    their two-plane forms) through the main resizer, with the sensor's
+    V4L2 controls passed on so that user space drives the exposure
+    through the node it captures from;
+  * the ISP core set up for a bayer input and a YUV output in the full
+    range (BT.601), the image stabilisation window covering the frame;
+  * the image parameters as V4L2 controls of the subdevice, which the
+    video node passes on (include/uapi/linux/rkisp3-config.h,
+    V4L2_CID_USER_RKISP3_BASE): the black level of the four bayer
+    channels, the white balance gains in 8.8, the colour correction
+    matrix in 7.0 with its offsets and its strength by luma, and the
+    49 point gamma curve of the output.  They are written each time the
+    ISP starts (the registers do not keep their values while the power
+    domain is off) and at once while it runs; the core takes a value at
+    the next frame.  Without them the ISP applies unity gains, the
+    identity matrix and the gamma curve the back camera of the board
+    ships with.
+
+The statistics of the ISP, noise reduction and sharpening are not
+implemented yet.
+
+VICAP gets the "online" path for it (rockchip/cam): the channel of a
+CSI host can be handed to an ISP instead of being written to memory
+(rk_vicap_to_isp_enable()), and a VICAP without "rockchip,csi-index"
+registers no video nodes and no async notifier.
+
+Power: the ISP and its IOMMU share a power domain and the ISP's resets
+reset the IOMMU too, so the resets are pulsed while the IOMMU is
+suspended, at the first power-up after an idle period, as VICAP does.
+
+The ISP core clock is set to 300 MHz, which covers the sensors of the
+board at 30 frames a second.
+
+---
+--- a/drivers/media/platform/rockchip/Kconfig
++++ b/drivers/media/platform/rockchip/Kconfig
+@@ -3,6 +3,7 @@
+ comment "Rockchip media platform drivers"
+ 
+ source "drivers/media/platform/rockchip/cam/Kconfig"
++source "drivers/media/platform/rockchip/rkisp3/Kconfig"
+ source "drivers/media/platform/rockchip/rga/Kconfig"
+ source "drivers/media/platform/rockchip/rkisp1/Kconfig"
+ source "drivers/media/platform/rockchip/rkvdec/Kconfig"
+--- a/drivers/media/platform/rockchip/Makefile
++++ b/drivers/media/platform/rockchip/Makefile
+@@ -1,5 +1,6 @@
+ # SPDX-License-Identifier: GPL-2.0-only
+ obj-y += cam/
++obj-$(CONFIG_VIDEO_ROCKCHIP_ISP3) += rkisp3/
+ obj-y += rga/
+ obj-y += rkisp1/
+ obj-y += rkvdec/
+--- a/include/uapi/linux/v4l2-controls.h
++++ b/include/uapi/linux/v4l2-controls.h
+@@ -228,6 +228,12 @@
+  */
+ #define V4L2_CID_USER_RKISP1_BASE		(V4L2_CID_USER_BASE + 0x1220)
+ 
++/*
++ * The base for Rockchip RK3588 ISP (rkisp3) driver controls.
++ * We reserve 16 controls for this driver.
++ */
++#define V4L2_CID_USER_RKISP3_BASE		(V4L2_CID_USER_BASE + 0x1260)
++
+ /* MPEG-class control IDs */
+ /* The MPEG controls are applicable to all codec controls
+  * and the 'MPEG' part of the define is historical */
+--- /dev/null
++++ b/Documentation/devicetree/bindings/media/rockchip,rk3588-isp.yaml
+@@ -0,0 +1,124 @@
++# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
++%YAML 1.2
++---
++$id: http://devicetree.org/schemas/media/rockchip,rk3588-isp.yaml#
++$schema: http://devicetree.org/meta-schemas/core.yaml#
++
++title: Rockchip RK3588 Image Signal Processor
++
++maintainers:
++  - The LineageOS Project <https://github.com/LineageOS>
++
++description: |
++  The RK3588 has two image signal processors (ISP0 at 0xfdcb0000, ISP1 at
++  0xfdcc0000).  An ISP takes the raw Bayer frames of a sensor as the video
++  capture front end (VICAP) hands them over and writes the processed image
++  to memory.  The sensor is behind a MIPI CSI-2 host; the ISP asks VICAP for
++  the "online" path of that host, so the device tree names both: the CSI
++  host by its index and VICAP by a phandle.
++
++properties:
++  compatible:
++    const: rockchip,rk3588-isp
++
++  reg:
++    maxItems: 1
++
++  interrupts:
++    items:
++      - description: The frame interrupts of the ISP core.
++      - description: The frame-end interrupt of the write memory interface.
++
++  interrupt-names:
++    items:
++      - const: isp
++      - const: mi
++
++  clocks:
++    items:
++      - description: The AXI bus clock.
++      - description: The AHB bus clock.
++      - description: The core clock, whose rate follows the data rate of the input.
++      - description: The clock of the core's memory interface.
++      - description: The clock of the core's capture interface.
++
++  clock-names:
++    items:
++      - const: aclk
++      - const: hclk
++      - const: core
++      - const: marvin
++      - const: vicap
++
++  resets:
++    minItems: 2
++    maxItems: 4
++    description:
++      The resets of the ISP core and of its capture interface, optionally
++      those of its bus interface first.  They are pulsed while the IOMMU of
++      the ISP is suspended, as they reset it too.
++
++  power-domains:
++    maxItems: 1
++
++  iommus:
++    maxItems: 1
++    description: The IOMMU of the ISP, which the mainpath writes through.
++
++  rockchip,vicap:
++    $ref: /schemas/types.yaml#/definitions/phandle
++    description: The video capture front end that feeds this ISP.
++
++  rockchip,csi-index:
++    $ref: /schemas/types.yaml#/definitions/uint32
++    minimum: 0
++    maximum: 5
++    description: The MIPI CSI-2 host the sensor of this ISP is on.
++
++  port:
++    $ref: /schemas/graph.yaml#/properties/port
++    description: The input, connected to the MIPI CSI-2 host.
++
++required:
++  - compatible
++  - reg
++  - interrupts
++  - interrupt-names
++  - clocks
++  - clock-names
++  - iommus
++  - rockchip,vicap
++  - rockchip,csi-index
++  - port
++
++additionalProperties: false
++
++examples:
++  - |
++    #include <dt-bindings/interrupt-controller/arm-gic.h>
++    #include <dt-bindings/clock/rockchip,rk3588-cru.h>
++    #include <dt-bindings/power/rk3588-power.h>
++    #include <dt-bindings/reset/rockchip,rk3588-cru.h>
++
++    isp0: isp@fdcb0000 {
++        compatible = "rockchip,rk3588-isp";
++        reg = <0x0 0xfdcb0000 0x0 0x7f00>;
++        interrupts = <GIC_SPI 131 IRQ_TYPE_LEVEL_HIGH 0>,
++                     <GIC_SPI 133 IRQ_TYPE_LEVEL_HIGH 0>;
++        interrupt-names = "isp", "mi";
++        clocks = <&cru ACLK_ISP0>, <&cru HCLK_ISP0>,
++                 <&cru CLK_ISP0_CORE>, <&cru CLK_ISP0_CORE_MARVIN>,
++                 <&cru CLK_ISP0_CORE_VICAP>;
++        clock-names = "aclk", "hclk", "core", "marvin", "vicap";
++        resets = <&cru SRST_ISP0>, <&cru SRST_ISP0_VICAP>;
++        power-domains = <&power RK3588_PD_VI>;
++        iommus = <&isp0_mmu>;
++        rockchip,vicap = <&vicap>;
++        rockchip,csi-index = <3>;
++
++        port {
++            isp0_in: endpoint {
++                remote-endpoint = <&mipi3_csi2_out>;
++            };
++        };
++    };
+--- /dev/null
++++ b/include/uapi/linux/rkisp3-config.h
+@@ -0,0 +1,82 @@
++/* SPDX-License-Identifier: ((GPL-2.0+ WITH Linux-syscall-note) OR BSD-3-Clause) */
++/*
++ * Rockchip RK3588 ISP userspace API
++ */
++
++#ifndef _UAPI_RKISP3_CONFIG_H
++#define _UAPI_RKISP3_CONFIG_H
++
++#include <linux/v4l2-controls.h>
++
++#define RKISP3_NCHANNELS	4	/* R, Gr, Gb, B: the four bayer channels */
++#define RKISP3_NCCM_COEFFS	9	/* the rows and the columns of the matrix */
++#define RKISP3_NCCM_OFFSETS	3	/* one offset a matrix row */
++#define RKISP3_NCCM_LUMA_ALPHA	17	/* the strength of the matrix by luma */
++#define RKISP3_NGAMMA_OUT	49	/* the gamma curve from black to white */
++
++/*
++ * The image parameters of the ISP are controls of its subdevice; the video
++ * nodes pass them on.  A value set while the pipeline streams takes effect
++ * at the next frame.
++ *
++ * Four channel values are in the order red, the green in the row of the red
++ * (Gr), the green in the row of the blue (Gb), blue.
++ *
++ * An array control reports one default value for all its elements
++ * (VIDIOC_QUERY_EXT_CTRL), so the values an ISP starts with are the current
++ * ones when its device appears: no black level, gains of 256, the identity
++ * matrix without offsets, a luma alpha of 1024 everywhere, the gamma curve
++ * of the back camera of the board and the curve on.
++ */
++
++/*
++ * V4L2_CID_RKISP3_BLACK_LEVEL: The black level in raw counts, subtracted
++ * from each bayer channel of the input.  Four values; all four zero leaves
++ * the input as it is.
++ */
++#define V4L2_CID_RKISP3_BLACK_LEVEL		(V4L2_CID_USER_RKISP3_BASE + 0)
++
++/*
++ * V4L2_CID_RKISP3_WB_GAIN: The white balance gains in 8.8 fixed point, one
++ * per bayer channel.  Four values, 256 is unity.
++ */
++#define V4L2_CID_RKISP3_WB_GAIN			(V4L2_CID_USER_RKISP3_BASE + 1)
++
++/*
++ * V4L2_CID_RKISP3_CCM: The colour correction matrix in 7.0 fixed point,
++ * applied to the white balanced image: nine values, a row (output red,
++ * green, blue) at a time, a column (input red, green, blue) in each row.
++ * The identity matrix leaves the colours as they are.
++ */
++#define V4L2_CID_RKISP3_CCM			(V4L2_CID_USER_RKISP3_BASE + 2)
++
++/*
++ * V4L2_CID_RKISP3_CCM_OFFSETS: What the matrix adds to each output channel
++ * after the multiplication, in raw counts.  Three values, for output red,
++ * green and blue.
++ */
++#define V4L2_CID_RKISP3_CCM_OFFSETS		(V4L2_CID_USER_RKISP3_BASE + 3)
++
++/*
++ * V4L2_CID_RKISP3_CCM_LUMA_ALPHA: How much of the matrix result each luma
++ * level takes, from black to white: 17 values in 10.0 fixed point, 1024
++ * applies the matrix in full and 0 keeps the input.  (The control is named
++ * "Color Correction Luma Alpha": a V4L2 control name has 31 characters.)
++ */
++#define V4L2_CID_RKISP3_CCM_LUMA_ALPHA		(V4L2_CID_USER_RKISP3_BASE + 4)
++
++/*
++ * V4L2_CID_RKISP3_GAMMA_OUT: The gamma curve of the output, 49 values in
++ * the range 0..4095: the output levels of 49 input levels from black to
++ * white at the hardware's own spacing of them (logarithmic, dense near
++ * black; the curve the board ships with is defined on it).
++ */
++#define V4L2_CID_RKISP3_GAMMA_OUT		(V4L2_CID_USER_RKISP3_BASE + 5)
++
++/*
++ * V4L2_CID_RKISP3_GAMMA_OUT_ENABLE: Whether the gamma curve is applied.
++ * Without it the output is linear.
++ */
++#define V4L2_CID_RKISP3_GAMMA_OUT_ENABLE	(V4L2_CID_USER_RKISP3_BASE + 6)
++
++#endif /* _UAPI_RKISP3_CONFIG_H */
+--- /dev/null
++++ b/drivers/media/platform/rockchip/rkisp3/Kconfig
+@@ -0,0 +1,21 @@
++# SPDX-License-Identifier: GPL-2.0-only
++
++config VIDEO_ROCKCHIP_ISP3
++	tristate "Rockchip RK3588 ISP (ISP v30)"
++	depends on V4L_PLATFORM_DRIVERS
++	depends on VIDEO_DEV && (ARCH_ROCKCHIP || COMPILE_TEST)
++	depends on MEDIA_CAMERA_SUPPORT
++	select MEDIA_CONTROLLER
++	select VIDEO_V4L2_SUBDEV_API
++	select V4L2_FWNODE
++	select VIDEOBUF2_DMA_CONTIG
++	select VIDEO_ROCKCHIP_CAM
++	help
++	  Say Y here to enable the ISP driver for Rockchip RK3588.
++	  The SoC has two ISPs, each taking the raw frames of a sensor as
++	  VICAP hands them over and writing the processed image (YUV) to
++	  memory through its mainpath.  The statistics and parameter nodes
++	  of the ISP are not implemented yet.
++
++	  To compile this driver as a module, choose M here: the module
++	  will be called rkisp3.
+--- /dev/null
++++ b/drivers/media/platform/rockchip/rkisp3/Makefile
+@@ -0,0 +1,4 @@
++# SPDX-License-Identifier: GPL-2.0-only
++
++obj-$(CONFIG_VIDEO_ROCKCHIP_ISP3) += rkisp3.o
++rkisp3-y += rkisp3-dev.o rkisp3-isp.o rkisp3-params.o rkisp3-capture.o
+--- /dev/null
++++ b/drivers/media/platform/rockchip/rkisp3/rkisp3-capture.c
+@@ -0,0 +1,1022 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Rockchip RK3588 ISP: the mainpath video node
++ *
++ * The mainpath writes the processed image to memory: a window of the ISP
++ * output goes through the main resizer and the write memory interface
++ * fills the queued buffers, semi-planar YUV 4:2:0.
++ *
++ * The write interface works one frame ahead: the INIT registers hold the
++ * address of the next buffer, which is latched into the shadow registers at
++ * the end of a frame and written during the following one.  The frame-end
++ * interrupt of the interface hands the finished buffer back and puts the
++ * next queued one into the INIT registers; with none queued, frames go to a
++ * dummy buffer.
++ */
++
++#include <linux/delay.h>
++#include <linux/dma-mapping.h>
++#include <linux/videodev2.h>
++
++#include <media/v4l2-ctrls.h>
++#include <media/v4l2-event.h>
++#include <media/v4l2-fh.h>
++#include <media/v4l2-ioctl.h>
++#include <media/v4l2-mc.h>
++#include <media/videobuf2-dma-contig.h>
++
++#include "rkisp3.h"
++#include "rkisp3-regs.h"
++
++/* The output of the resizer; the ISP itself takes up to 4672 x 3504. */
++#define RKISP3_MIN_WIDTH	32
++#define RKISP3_MIN_HEIGHT	32
++#define RKISP3_MAX_WIDTH	4416
++#define RKISP3_MAX_HEIGHT	3312
++
++/* How far the resizer may scale, either way. */
++#define RKISP3_RSZ_MAX_RATIO	8
++
++static const struct rkisp3_fmt rkisp3_formats[] = {
++	{ V4L2_PIX_FMT_NV12, 1, false },
++	{ V4L2_PIX_FMT_NV21, 1, true },
++	{ V4L2_PIX_FMT_NV12M, 2, false },
++	{ V4L2_PIX_FMT_NV21M, 2, true },
++};
++
++static const struct rkisp3_fmt *rkisp3_find_fmt(u32 fourcc)
++{
++	unsigned int i;
++
++	for (i = 0; i < ARRAY_SIZE(rkisp3_formats); i++) {
++		if (rkisp3_formats[i].fourcc == fourcc)
++			return &rkisp3_formats[i];
++	}
++	return NULL;
++}
++
++/*
++ * The luma plane: its height is rounded up to a multiple of 16 lines, which
++ * makes its size a multiple of 256 bytes, what the write interface wants
++ * for its longest bursts.
++ */
++static u32 rkisp3_luma_size(u32 bytesperline, u32 height)
++{
++	return bytesperline * ALIGN(height, 16);
++}
++
++/*
++ * What the write interface writes of the chroma: the plane's size, and
++ * more.  It writes 16 bytes past the end of every frame, and with a height
++ * that is not a multiple of 16 it goes on for another 1.5 x (16 - height
++ * mod 16) rows (measured on the board: 12 rows at 1080 and 1224 lines, 21
++ * at 946).  So the chroma gets 24 rows and 64 bytes more than the frame.
++ */
++#define RKISP3_CHROMA_EXTRA_ROWS	24
++#define RKISP3_CHROMA_EXTRA_BYTES	64
++
++static u32 rkisp3_chroma_size(u32 bytesperline, u32 height)
++{
++	return rkisp3_luma_size(bytesperline, height) / 2 +
++	       RKISP3_CHROMA_EXTRA_ROWS * bytesperline +
++	       RKISP3_CHROMA_EXTRA_BYTES;
++}
++
++/* What a buffer needs for memory plane |plane| of a format with |planes|
++ * memory planes: with one, luma and chroma share it. */
++static u32 rkisp3_plane_size(unsigned int planes, u32 bytesperline, u32 height,
++			     unsigned int plane)
++{
++	if (planes == 1)
++		return rkisp3_luma_size(bytesperline, height) +
++		       rkisp3_chroma_size(bytesperline, height);
++	return plane ? rkisp3_chroma_size(bytesperline, height) :
++		       rkisp3_luma_size(bytesperline, height);
++}
++
++/* The same for the format a stream runs with (set once it is registered):
++ * what a buffer of it is allocated with.  Every plane gets the bring-up
++ * room, so that a write past it lands in the buffer instead of in unmapped
++ * pages. */
++static u32 rkisp3_stream_plane_size(const struct rkisp3_stream *stream, unsigned int plane)
++{
++	return rkisp3_plane_size(stream->fmt->planes, stream->pixm.plane_fmt[0].bytesperline,
++				 stream->pixm.height, plane) +
++	       ((u32)rkisp3_slack_mb << 20);
++}
++
++static size_t rkisp3_frame_size(const struct rkisp3_stream *stream)
++{
++	unsigned int plane;
++	size_t size = 0;
++
++	for (plane = 0; plane < stream->fmt->planes; plane++)
++		size += rkisp3_stream_plane_size(stream, plane);
++	return size;
++}
++
++/* ---- buffers ---------------------------------------------------------------*/
++
++static int rkisp3_dummy_buf_create(struct rkisp3_stream *stream)
++{
++	stream->dummy_size = rkisp3_frame_size(stream);
++	stream->dummy_vaddr = dma_alloc_coherent(stream->isp->dev, stream->dummy_size,
++						 &stream->dummy_dma, GFP_KERNEL);
++	if (!stream->dummy_vaddr)
++		return -ENOMEM;
++	return 0;
++}
++
++static void rkisp3_dummy_buf_destroy(struct rkisp3_stream *stream)
++{
++	if (!stream->dummy_vaddr)
++		return;
++	dma_free_coherent(stream->isp->dev, stream->dummy_size, stream->dummy_vaddr,
++			  stream->dummy_dma);
++	stream->dummy_vaddr = NULL;
++}
++
++/* The address of plane |plane| of |buf|, or of the dummy buffer. */
++static dma_addr_t rkisp3_plane_addr(const struct rkisp3_stream *stream,
++				    struct rkisp3_buffer *buf, unsigned int plane)
++{
++	/* NULL is the dummy buffer, which frames without a queued one go to. */
++	if (!buf)
++		return stream->dummy_dma;
++
++	/* One memory plane: the chroma follows the luma. */
++	if (plane && stream->fmt->planes == 1)
++		return vb2_dma_contig_plane_dma_addr(&buf->vb.vb2_buf, 0) +
++		       rkisp3_luma_size(stream->pixm.plane_fmt[0].bytesperline,
++					stream->pixm.height);
++
++	return vb2_dma_contig_plane_dma_addr(&buf->vb.vb2_buf, plane);
++}
++
++/* Makes |buf| the buffer of the frame after the one the INIT registers
++ * name now (NULL for the dummy buffer). */
++static void rkisp3_set_next_buf(struct rkisp3_stream *stream, struct rkisp3_buffer *buf)
++{
++	struct rkisp3 *isp = stream->isp;
++
++	stream->next = buf;
++	rkisp3_write(isp, RKISP3_MI_MP_Y_BASE_AD_INIT, rkisp3_plane_addr(stream, buf, 0));
++	rkisp3_write(isp, RKISP3_MI_MP_CB_BASE_AD_INIT, rkisp3_plane_addr(stream, buf, 1));
++	rkisp3_write(isp, RKISP3_MI_MP_CR_BASE_AD_INIT, 0);
++	rkisp3_write(isp, RKISP3_MI_MP_Y_OFFS_CNT_INIT, 0);
++	rkisp3_write(isp, RKISP3_MI_MP_CB_OFFS_CNT_INIT, 0);
++	rkisp3_write(isp, RKISP3_MI_MP_CR_OFFS_CNT_INIT, 0);
++}
++
++/* Takes the first queued buffer; the queue lock is held. */
++static struct rkisp3_buffer *rkisp3_first_queued(struct rkisp3_stream *stream)
++{
++	struct rkisp3_buffer *buf = NULL;
++
++	if (!list_empty(&stream->bufs)) {
++		buf = list_first_entry(&stream->bufs, struct rkisp3_buffer, queue);
++		list_del(&buf->queue);
++	}
++	return buf;
++}
++
++/* Bring-up: an event of the stream's first moments. */
++static void rkisp3_trace_event(struct rkisp3_stream *stream, u32 kind)
++{
++	unsigned int n = stream->num_events;
++
++	if (!rkisp3_trace || n >= ARRAY_SIZE(stream->events))
++		return;
++	stream->events[n].kind = kind;
++	stream->events[n].us = div64_u64(ktime_get_ns() - stream->start_time, 1000);
++	stream->events[n].starts = stream->isp->isp_frames;
++	stream->num_events = n + 1;
++}
++
++/* A finished frame leaves the pipeline of buffers: |done| receives it. */
++static void rkisp3_mi_frame_end(struct rkisp3_stream *stream, struct rkisp3_buffer **done)
++{
++	struct rkisp3 *isp = stream->isp;
++	struct rkisp3_buffer *finished, *next;
++	unsigned long flags;
++	unsigned int frame;
++
++	spin_lock_irqsave(&stream->qlock, flags);
++	finished = stream->curr;
++	stream->curr = stream->next;
++	next = rkisp3_first_queued(stream);
++	rkisp3_set_next_buf(stream, next);
++	/* The one before it, if it was still waiting for its frame start. */
++	*done = stream->done;
++	stream->done = finished;
++	frame = stream->frames++;
++	spin_unlock_irqrestore(&stream->qlock, flags);
++	rkisp3_trace_event(stream, 2);
++
++	/* Bring-up: where the first frames went, and what the interface holds
++	 * for the next one; rkisp3_trace_frames() shows them. */
++	if (frame < ARRAY_SIZE(stream->trace)) {
++		stream->trace[frame].frame = frame;
++		stream->trace[frame].written[0] = rkisp3_plane_addr(stream, finished, 0);
++		stream->trace[frame].written[1] = rkisp3_plane_addr(stream, finished, 1);
++		stream->trace[frame].latched[0] = rkisp3_read(isp, RKISP3_MI_MP_Y_BASE_SHD);
++		stream->trace[frame].latched[1] = rkisp3_read(isp, RKISP3_MI_MP_CB_BASE_SHD);
++		stream->trace[frame].next = rkisp3_plane_addr(stream, stream->next, 0);
++		stream->trace[frame].init = rkisp3_read(isp, RKISP3_MI_MP_Y_BASE_AD_INIT);
++		stream->trace[frame].y_size = rkisp3_read(isp, RKISP3_MI_MP_Y_SIZE_SHD);
++		stream->trace[frame].cb_size = rkisp3_read(isp, RKISP3_MI_MP_CB_SIZE_SHD);
++		stream->trace[frame].ctrl_shd = rkisp3_read(isp, RKISP3_MI_CTRL_SHD);
++		stream->trace[frame].isp_err = rkisp3_read(isp, RKISP3_ISP_ERR);
++		stream->trace[frame].isp_lines = rkisp3_read(isp, RKISP3_ISP_DEBUG2);
++		stream->trace[frame].isp_frames = stream->isp->isp_frames;
++	}
++}
++
++void rkisp3_capture_irq(struct rkisp3 *isp)
++{
++	struct rkisp3_buffer *done = NULL;
++
++	if (rkisp3_read(isp, RKISP3_MI_MIS) & RKISP3_MI_MP_FRAME) {
++		rkisp3_write(isp, RKISP3_MI_ICR, RKISP3_MI_MP_FRAME);
++		if (isp->mainpath.streaming)
++			rkisp3_mi_frame_end(&isp->mainpath, &done);
++	}
++
++	rkisp3_buffer_done(&isp->mainpath, done);
++}
++
++/* The ISP ended a frame (the input frame, before the resizer). */
++void rkisp3_capture_frame_end(struct rkisp3 *isp)
++{
++	rkisp3_trace_event(&isp->mainpath, 3);
++}
++
++/* Hands a finished frame back.  The frame-end interrupt comes before the
++ * last lines are in memory, so this is called at the next frame start (or
++ * when the stream stops). */
++void rkisp3_buffer_done(struct rkisp3_stream *stream, struct rkisp3_buffer *buf)
++{
++	if (!buf)
++		return;
++
++	buf->vb.vb2_buf.timestamp = ktime_get_ns();
++	buf->vb.sequence = stream->sequence++;
++	buf->vb.field = V4L2_FIELD_NONE;
++	vb2_buffer_done(&buf->vb.vb2_buf, VB2_BUF_STATE_DONE);
++}
++
++/* Takes the frame waiting for its frame start, if any. */
++static struct rkisp3_buffer *rkisp3_take_done(struct rkisp3_stream *stream)
++{
++	struct rkisp3_buffer *done;
++	unsigned long flags;
++
++	spin_lock_irqsave(&stream->qlock, flags);
++	done = stream->done;
++	stream->done = NULL;
++	spin_unlock_irqrestore(&stream->qlock, flags);
++	return done;
++}
++
++/* At the frame start of the ISP the frame before it is in memory. */
++void rkisp3_capture_frame_start(struct rkisp3 *isp)
++{
++	isp->isp_frames++;
++	rkisp3_trace_event(&isp->mainpath, 1);
++	rkisp3_buffer_done(&isp->mainpath, rkisp3_take_done(&isp->mainpath));
++}
++
++/* ---- the resizer and the write interface ----------------------------------*/
++
++/*
++ * The scale factor of the resizer in its fixed point (65536 = the same
++ * size): the step from one output pixel to the next in input pixels, or
++ * its inverse when the image is enlarged.
++ */
++static u32 rkisp3_scale(u32 in, u32 out)
++{
++	if (in < out)
++		return (in - 1) * 65536 / (out - 1);
++	return (out - 1) * 65536 / (in - 1) + 1;
++}
++
++/*
++ * The main resizer from the ISP output to the buffer: luma over the whole
++ * image, chroma over half its width.  Off when the sizes are the same.
++ */
++static void rkisp3_config_rsz(struct rkisp3_stream *stream)
++{
++	struct rkisp3 *isp = stream->isp;
++	u32 in_w = stream->crop.width, in_h = stream->crop.height;
++	u32 out_w = stream->pixm.width, out_h = stream->pixm.height;
++	u32 ctrl = 0;
++	unsigned int i;
++
++	if (in_w != out_w || in_h != out_h) {
++		if (in_w < out_w)
++			ctrl |= RKISP3_MRSZ_SCALE_HY_UP | RKISP3_MRSZ_SCALE_HC_UP;
++		if (in_h < out_h)
++			ctrl |= RKISP3_MRSZ_SCALE_VY_UP | RKISP3_MRSZ_SCALE_VC_UP;
++		ctrl |= RKISP3_MRSZ_SCALE_HY_EN | RKISP3_MRSZ_SCALE_HC_EN |
++			RKISP3_MRSZ_SCALE_VY_EN | RKISP3_MRSZ_SCALE_VC_EN;
++
++		rkisp3_write(isp, RKISP3_MRSZ_PHASE_HY, 0);
++		rkisp3_write(isp, RKISP3_MRSZ_PHASE_HC, 0);
++		rkisp3_write(isp, RKISP3_MRSZ_PHASE_VY, 0);
++		rkisp3_write(isp, RKISP3_MRSZ_PHASE_VC, 0);
++
++		/* A linear table of interpolation weights. */
++		for (i = 0; i < 64; i++) {
++			rkisp3_write(isp, RKISP3_MRSZ_SCALE_LUT_ADDR, i);
++			rkisp3_write(isp, RKISP3_MRSZ_SCALE_LUT, i);
++		}
++
++		rkisp3_write(isp, RKISP3_MRSZ_SCALE_HY, rkisp3_scale(in_w, out_w));
++		rkisp3_write(isp, RKISP3_MRSZ_SCALE_HCB, rkisp3_scale(in_w / 2, out_w / 2));
++		rkisp3_write(isp, RKISP3_MRSZ_SCALE_HCR, rkisp3_scale(in_w / 2, out_w / 2));
++		rkisp3_write(isp, RKISP3_MRSZ_SCALE_VY, rkisp3_scale(in_h, out_h));
++		rkisp3_write(isp, RKISP3_MRSZ_SCALE_VC, rkisp3_scale(in_h, out_h));
++	}
++
++	rkisp3_write(isp, RKISP3_MRSZ_CTRL, ctrl);
++	rkisp3_set(isp, RKISP3_MRSZ_CTRL, RKISP3_MRSZ_CFG_UPD);
++}
++
++static void rkisp3_config_mi(struct rkisp3_stream *stream)
++{
++	struct rkisp3 *isp = stream->isp;
++	u32 luma = rkisp3_luma_size(stream->pixm.plane_fmt[0].bytesperline,
++				       stream->pixm.height);
++	/* The chroma plane starts this far behind the luma plane (or at
++	 * its own address: an aligned one, as the allocations are). */
++	dma_addr_t chroma_offset = stream->fmt->planes == 1 ? luma : 0;
++	u32 ctrl = RKISP3_MI_CTRL_MP_ENABLE | RKISP3_MI_CTRL_MP_AUTOUPDATE |
++		   RKISP3_MI_CTRL_INIT_BASE_EN | RKISP3_MI_CTRL_INIT_OFFSET_EN |
++		   RKISP3_MI_CTRL_MP_WRITE_YUV_SPLA;
++
++	/*
++	 * The longest burst is 16 beats of 16 bytes; it may not run past
++	 * the end of the luma plane, nor of the part of the buffer the
++	 * chroma plane starts in.
++	 */
++	if (!(luma % 256) && !(chroma_offset % 256))
++		ctrl |= RKISP3_MI_CTRL_BURST_LUM_16 | RKISP3_MI_CTRL_BURST_CHROM_16;
++	else if (!(luma % 128) && !(chroma_offset % 128))
++		ctrl |= RKISP3_MI_CTRL_BURST_LUM_8 | RKISP3_MI_CTRL_BURST_CHROM_8;
++	else
++		ctrl |= RKISP3_MI_CTRL_BURST_LUM_4 | RKISP3_MI_CTRL_BURST_CHROM_4;
++
++	rkisp3_write(isp, RKISP3_MI_MP_Y_SIZE_INIT, luma);
++	rkisp3_write(isp, RKISP3_MI_MP_CB_SIZE_INIT, luma / 2);
++	rkisp3_write(isp, RKISP3_MI_MP_CR_SIZE_INIT, 0);
++	rkisp3_write(isp, RKISP3_MI_MP_Y_LLENGTH, stream->pixm.plane_fmt[0].bytesperline);
++	rkisp3_write(isp, RKISP3_MI_MP_Y_PIC_WIDTH, stream->pixm.width);
++	rkisp3_write(isp, RKISP3_MI_MP_Y_PIC_HEIGHT, stream->pixm.height);
++
++	/* 4:2:0 chroma, interleaved in the order of the format. */
++	rkisp3_update(isp, RKISP3_MPFBC_CTRL, RKISP3_MPFBC_CTRL_MP_YUV_422,
++		      RKISP3_MPFBC_CTRL_SEPARATE_YUV_CFG);
++	rkisp3_update(isp, RKISP3_MI_WR_XTD_FORMAT_CTRL,
++		      RKISP3_MI_WR_XTD_FORMAT_CTRL_MP_UV_SWAP,
++		      stream->fmt->uv_swap ? RKISP3_MI_WR_XTD_FORMAT_CTRL_MP_UV_SWAP : 0);
++
++	rkisp3_write(isp, RKISP3_MI_CTRL, ctrl);
++	rkisp3_write(isp, RKISP3_MI_ICR, RKISP3_MI_MP_FRAME);
++}
++
++/* ---- starting and stopping ------------------------------------------------*/
++
++/*
++ * The video node is where the sensor is driven from: it passes the
++ * sensor's V4L2 controls on (exposure, gain, blanking).
++ */
++static void rkisp3_add_sensor_controls(struct rkisp3_stream *stream)
++{
++	struct v4l2_subdev *sensor;
++
++	if (stream->controls_added || !stream->isp->src_sd)
++		return;
++	sensor = rk_csi2_get_sensor(stream->isp->src_sd);
++	if (sensor && sensor->ctrl_handler) {
++		v4l2_ctrl_add_handler(&stream->ctrl_handler, sensor->ctrl_handler, NULL, true);
++		stream->controls_added = true;
++	}
++}
++
++/* The input of the ISP is the sensor's frame; make sure it is known. */
++static void rkisp3_update_sink_fmt(struct rkisp3 *isp)
++{
++	struct v4l2_subdev_format fmt = {
++		.pad = 0,
++		.which = V4L2_SUBDEV_FORMAT_ACTIVE,
++	};
++
++	if (v4l2_subdev_call_state_active(isp->src_sd, pad, get_fmt, &fmt))
++		return;
++	if (rkisp3_bayer_pattern(fmt.format.code) >= 0)
++		isp->sink_fmt = fmt.format;
++}
++
++/* ---- bring-up trace ---------------------------------------------------------*/
++
++/* The trace of a stream start: the layout of its buffers. */
++static void rkisp3_trace_start(struct rkisp3_stream *stream)
++{
++	dma_addr_t first[2] = { rkisp3_plane_addr(stream, stream->curr, 0),
++				rkisp3_plane_addr(stream, stream->curr, 1) };
++	dma_addr_t next = rkisp3_plane_addr(stream, stream->next, 0);
++	dma_addr_t dummy = stream->dummy_dma;
++
++	if (!rkisp3_trace)
++		return;
++	dev_info(stream->isp->dev,
++		 "%s: %ux%u -> %ux%u (%u planes): first Y %pad C %pad, next Y %pad, dummy %pad, MI_CTRL 0x%x\n",
++		 stream->name, stream->crop.width, stream->crop.height,
++		 stream->pixm.width, stream->pixm.height, stream->fmt->planes,
++		 &first[0], &first[1], &next, &dummy,
++		 rkisp3_read(stream->isp, RKISP3_MI_CTRL));
++}
++
++/* The trace of the stream's first frames.  Printed when the stream stops
++ * as well as it went on: a page-fault storm flushes the kernel log. */
++static void rkisp3_trace_frames(struct rkisp3_stream *stream)
++{
++	unsigned int i, n = ARRAY_SIZE(stream->trace);
++
++	if (!rkisp3_trace)
++		return;
++	rkisp3_trace_start(stream);
++	for (i = 0; i < n && stream->trace[i].frame == i; i++) {
++		dma_addr_t w0 = stream->trace[i].written[0], w1 = stream->trace[i].written[1];
++		dma_addr_t l0 = stream->trace[i].latched[0], l1 = stream->trace[i].latched[1];
++		dma_addr_t next = stream->trace[i].next, init = stream->trace[i].init;
++
++		dev_info(stream->isp->dev,
++			 "%s: frame %u end: written to Y %pad C %pad; latched for the next: Y %pad C %pad (sizes 0x%x, 0x%x, ctrl shd 0x%x); next buffer Y %pad, INIT Y %pad; ISP: err 0x%x, lines 0x%x, %u frame starts\n",
++			 stream->name, i, &w0, &w1, &l0, &l1, stream->trace[i].y_size,
++			 stream->trace[i].cb_size, stream->trace[i].ctrl_shd, &next, &init,
++			 stream->trace[i].isp_err, stream->trace[i].isp_lines,
++			 stream->trace[i].isp_frames);
++	}
++	dev_info(stream->isp->dev, "%s: %u frame ends in all\n", stream->name, stream->frames);
++	/* The first frame starts (S, with the ISP's count of them), the ISP's
++	 * frame ends (F) and the write interface's (E) in order, at
++	 * microseconds since the stream started. */
++	for (i = 0; i < stream->num_events;) {
++		unsigned int j;
++		char line[200];
++
++		/* At most eight to a line. */
++		line[0] = '\0';
++		for (j = i; j < stream->num_events && j < i + 8; j++)
++			scnprintf(line + strlen(line), sizeof(line) - strlen(line), "%s%u@%u ",
++				   stream->events[j].kind == 1 ? "S" :
++				     stream->events[j].kind == 3 ? "F" : "E",
++				   stream->events[j].kind == 1 ? stream->events[j].starts : 0,
++				   (unsigned int)stream->events[j].us);
++		dev_info(stream->isp->dev, "%s: %s(%u ISP frame starts in all)\n",
++			 stream->name, line, stream->isp->isp_frames);
++		i = j;
++	}
++}
++
++static int rkisp3_stream_start(struct rkisp3_stream *stream)
++{
++	struct rkisp3 *isp = stream->isp;
++	struct rkisp3_buffer *first;
++	unsigned long flags;
++	int ret;
++
++	ret = rkisp3_dummy_buf_create(stream);
++	if (ret)
++		return ret;
++
++	/* The window the resizer takes: the whole ISP output. */
++	stream->crop.left = 0;
++	stream->crop.top = 0;
++	stream->crop.width = ALIGN_DOWN(isp->sink_fmt.width, 16);
++	stream->crop.height = ALIGN_DOWN(isp->sink_fmt.height, 8);
++
++	rkisp3_config_rsz(stream);
++	rkisp3_config_mi(stream);
++
++	/*
++	 * The first frame goes to whatever the shadow registers hold: latch
++	 * the first buffer (or the dummy buffer) into them, then name the
++	 * one after it.
++	 */
++	spin_lock_irqsave(&stream->qlock, flags);
++	first = rkisp3_first_queued(stream);
++	stream->curr = first;
++	rkisp3_set_next_buf(stream, first);
++	rkisp3_write(isp, RKISP3_MI_INIT, RKISP3_MI_INIT_SOFT_UPD);
++	rkisp3_set_next_buf(stream, rkisp3_first_queued(stream));
++	spin_unlock_irqrestore(&stream->qlock, flags);
++
++	stream->sequence = 0;
++	stream->frames = 0;
++	stream->streaming = true;
++
++	isp->isp_frames = 0;
++	stream->num_events = 0;
++	stream->start_time = ktime_get_ns();
++	memset(stream->trace, 0, sizeof(stream->trace));
++	rkisp3_trace_start(stream);
++	rkisp3_set(isp, RKISP3_MI_IMSC, RKISP3_MI_MP_FRAME);
++
++	return 0;
++}
++
++static void rkisp3_return_buffers(struct rkisp3_stream *stream, enum vb2_buffer_state state)
++{
++	struct rkisp3_buffer *buf, *tmp;
++	LIST_HEAD(local);
++	unsigned long flags;
++
++	spin_lock_irqsave(&stream->qlock, flags);
++	list_splice_init(&stream->bufs, &local);
++	if (stream->done) {
++		list_add(&stream->done->queue, &local);
++		stream->done = NULL;
++	}
++	if (stream->curr) {
++		list_add(&stream->curr->queue, &local);
++		stream->curr = NULL;
++	}
++	if (stream->next) {
++		list_add(&stream->next->queue, &local);
++		stream->next = NULL;
++	}
++	spin_unlock_irqrestore(&stream->qlock, flags);
++
++	list_for_each_entry_safe(buf, tmp, &local, queue) {
++		list_del(&buf->queue);
++		vb2_buffer_done(&buf->vb.vb2_buf, state);
++	}
++}
++
++static void rkisp3_stream_stop(struct rkisp3_stream *stream)
++{
++	struct rkisp3 *isp = stream->isp;
++	unsigned int i;
++
++	stream->streaming = false;
++
++	rkisp3_update(isp, RKISP3_MI_IMSC, RKISP3_MI_MP_FRAME, 0);
++	rkisp3_update(isp, RKISP3_MI_CTRL, RKISP3_MI_CTRL_MP_ENABLE, 0);
++	/* Take it now, not at a frame end: the input is about to stop. */
++	rkisp3_write(isp, RKISP3_MI_INIT, RKISP3_MI_INIT_SOFT_UPD);
++
++	/* The frame in progress is still written; wait until the interface
++	 * has taken the new configuration. */
++	for (i = 0; i < 1000; i++) {
++		if (!(rkisp3_read(isp, RKISP3_MI_CTRL_SHD) & RKISP3_MI_CTRL_SHD_MP_OUT_ENABLED))
++			break;
++		usleep_range(500, 1000);
++	}
++	if (i == 1000)
++		dev_warn(isp->dev, "%s: the write interface did not stop\n", stream->name);
++
++	rkisp3_write(isp, RKISP3_MI_ICR, RKISP3_MI_MP_FRAME);
++	rkisp3_trace_frames(stream);
++	rkisp3_return_buffers(stream, VB2_BUF_STATE_ERROR);
++	rkisp3_dummy_buf_destroy(stream);
++}
++
++/* ---- vb2 ops ---------------------------------------------------------------*/
++
++static int rkisp3_queue_setup(struct vb2_queue *q, unsigned int *num_buffers,
++			      unsigned int *num_planes, unsigned int sizes[],
++			      struct device *alloc_devs[])
++{
++	struct rkisp3_stream *stream = vb2_get_drv_priv(q);
++	unsigned int i;
++
++	if (*num_planes) {
++		for (i = 0; i < *num_planes; i++) {
++			if (sizes[i] < rkisp3_stream_plane_size(stream, i))
++				return -EINVAL;
++		}
++		return 0;
++	}
++
++	*num_planes = stream->fmt->planes;
++	for (i = 0; i < *num_planes; i++) {
++		sizes[i] = rkisp3_stream_plane_size(stream, i);
++		alloc_devs[i] = stream->isp->dev;
++	}
++	return 0;
++}
++
++static int rkisp3_buf_prepare(struct vb2_buffer *vb)
++{
++	struct rkisp3_stream *stream = vb2_get_drv_priv(vb->vb2_queue);
++	unsigned int i;
++
++	for (i = 0; i < vb->num_planes; i++) {
++		if (vb2_plane_size(vb, i) < rkisp3_stream_plane_size(stream, i))
++			return -EINVAL;
++		vb2_set_plane_payload(vb, i, rkisp3_stream_plane_size(stream, i));
++	}
++	return 0;
++}
++
++static void rkisp3_buf_queue(struct vb2_buffer *vb)
++{
++	struct rkisp3_stream *stream = vb2_get_drv_priv(vb->vb2_queue);
++	struct rkisp3_buffer *buf = to_rkisp3_buffer(vb);
++	unsigned long flags;
++
++	spin_lock_irqsave(&stream->qlock, flags);
++	list_add_tail(&buf->queue, &stream->bufs);
++	/* A free place behind the buffer being written: fill it at once. */
++	if (stream->streaming && !stream->next)
++		rkisp3_set_next_buf(stream, rkisp3_first_queued(stream));
++	spin_unlock_irqrestore(&stream->qlock, flags);
++}
++
++static int rkisp3_start_streaming(struct vb2_queue *q, unsigned int count)
++{
++	struct rkisp3_stream *stream = vb2_get_drv_priv(q);
++	struct rkisp3 *isp = stream->isp;
++	int ret;
++
++	mutex_lock(&isp->stream_lock);
++
++	if (!isp->src_sd || !isp->vicap) {
++		ret = -ENODEV;
++		goto err_return_buffers;
++	}
++
++	/* From here on the links of the pipeline stay as they are. */
++	ret = video_device_pipeline_start(&stream->vdev, &isp->pipe);
++	if (ret)
++		goto err_return_buffers;
++
++	rkisp3_add_sensor_controls(stream);
++	rkisp3_update_sink_fmt(isp);
++
++	ret = rkisp3_power_on(isp);
++	if (ret)
++		goto err_pipeline_stop;
++
++	/* The buffers queued so far are in stream->bufs; the hardware
++	 * holds none yet. */
++	ret = rkisp3_stream_start(stream);
++	if (ret)
++		goto err_power_off;
++
++	/*
++	 * The ISP is configured and running before its input starts to
++	 * deliver, and it is the first stream that starts the input.
++	 */
++	if (isp->users++ == 0) {
++		rkisp3_isp_enable(isp);
++		ret = rkisp3_input_start(isp);
++		if (ret) {
++			rkisp3_isp_disable(isp);
++			isp->users--;
++			goto err_stream_stop;
++		}
++	}
++
++	mutex_unlock(&isp->stream_lock);
++	return 0;
++
++err_stream_stop:
++	rkisp3_stream_stop(stream);
++err_power_off:
++	rkisp3_power_off(isp);
++err_pipeline_stop:
++	video_device_pipeline_stop(&stream->vdev);
++err_return_buffers:
++	/*
++	 * vb2_start_streaming() queued all buffers before calling us and
++	 * expects them back in QUEUED state when we fail.
++	 */
++	rkisp3_return_buffers(stream, VB2_BUF_STATE_QUEUED);
++	mutex_unlock(&isp->stream_lock);
++	return ret;
++}
++
++static void rkisp3_stop_streaming(struct vb2_queue *q)
++{
++	struct rkisp3_stream *stream = vb2_get_drv_priv(q);
++	struct rkisp3 *isp = stream->isp;
++
++	mutex_lock(&isp->stream_lock);
++
++	/*
++	 * The write interface stops first; the frame in progress is not
++	 * written any more.  Then the ISP core, while its input still runs:
++	 * it ends the frame it is on and goes off.  The input stops last.
++	 */
++	rkisp3_stream_stop(stream);
++	if (--isp->users == 0) {
++		rkisp3_isp_disable(isp);
++		rkisp3_input_stop(isp);
++	}
++	rkisp3_power_off(isp);
++
++	video_device_pipeline_stop(&stream->vdev);
++	mutex_unlock(&isp->stream_lock);
++}
++
++static const struct vb2_ops rkisp3_vb2_ops = {
++	.queue_setup = rkisp3_queue_setup,
++	.buf_prepare = rkisp3_buf_prepare,
++	.buf_queue = rkisp3_buf_queue,
++	.start_streaming = rkisp3_start_streaming,
++	.stop_streaming = rkisp3_stop_streaming,
++	.wait_prepare = vb2_ops_wait_prepare,
++	.wait_finish = vb2_ops_wait_finish,
++};
++
++/* ---- V4L2 ioctls -----------------------------------------------------------*/
++
++static int rkisp3_querycap(struct file *file, void *priv, struct v4l2_capability *cap)
++{
++	strscpy(cap->driver, RKISP3_DRIVER_NAME, sizeof(cap->driver));
++	strscpy(cap->card, "rockchip,rk3588-isp", sizeof(cap->card));
++
++	return 0;
++}
++
++static int rkisp3_enum_fmt(struct file *file, void *priv, struct v4l2_fmtdesc *f)
++{
++	if (f->index >= ARRAY_SIZE(rkisp3_formats))
++		return -EINVAL;
++
++	f->pixelformat = rkisp3_formats[f->index].fourcc;
++	return 0;
++}
++
++/* Fits a requested format to what the node does: the size in the range of
++ * the resizer and in its ratio to the ISP output.  Returns the format
++ * the pixel format picked, the first one when the request is unknown. */
++static const struct rkisp3_fmt *rkisp3_adjust_fmt(struct rkisp3_stream *stream,
++						  struct v4l2_pix_format_mplane *pixm)
++{
++	const struct rkisp3_fmt *fmt = rkisp3_find_fmt(pixm->pixelformat);
++	struct rkisp3 *isp = stream->isp;
++	u32 in_w = ALIGN_DOWN(isp->sink_fmt.width, 16);
++	u32 in_h = ALIGN_DOWN(isp->sink_fmt.height, 8);
++	u32 w, h;
++	unsigned int i;
++
++	if (!fmt)
++		fmt = &rkisp3_formats[0];
++
++	w = clamp(pixm->width, RKISP3_MIN_WIDTH, RKISP3_MAX_WIDTH);
++	h = clamp(pixm->height, RKISP3_MIN_HEIGHT, RKISP3_MAX_HEIGHT);
++	if (w * RKISP3_RSZ_MAX_RATIO < in_w)
++		w = in_w / RKISP3_RSZ_MAX_RATIO;
++	if (h * RKISP3_RSZ_MAX_RATIO < in_h)
++		h = in_h / RKISP3_RSZ_MAX_RATIO;
++	w = round_down(w, 2);
++	h = round_down(h, 2);
++
++	pixm->width = w;
++	pixm->height = h;
++	pixm->pixelformat = fmt->fourcc;
++	pixm->field = V4L2_FIELD_NONE;
++	/* YCbCr BT.601 in the full range is what the ISP puts out. */
++	pixm->colorspace = V4L2_COLORSPACE_JPEG;
++	pixm->ycbcr_enc = V4L2_YCBCR_ENC_601;
++	pixm->quantization = V4L2_QUANTIZATION_FULL_RANGE;
++	pixm->xfer_func = V4L2_XFER_FUNC_SRGB;
++	pixm->num_planes = fmt->planes;
++	/* The chroma of a semi-planar format has half the samples of each of
++	 * its two components a row: as many bytes as a luma row.  A buffer is
++	 * as large as the write interface needs (rkisp3_plane_size()). */
++	for (i = 0; i < fmt->planes; i++) {
++		pixm->plane_fmt[i].bytesperline = ALIGN(w, 16);
++		pixm->plane_fmt[i].sizeimage = rkisp3_plane_size(fmt->planes, ALIGN(w, 16), h, i);
++	}
++
++	return fmt;
++}
++
++static int rkisp3_g_fmt(struct file *file, void *priv, struct v4l2_format *f)
++{
++	struct rkisp3_stream *stream = video_drvdata(file);
++
++	f->fmt.pix_mp = stream->pixm;
++	return 0;
++}
++
++static int rkisp3_s_fmt(struct file *file, void *priv, struct v4l2_format *f)
++{
++	struct rkisp3_stream *stream = video_drvdata(file);
++
++	if (vb2_is_busy(&stream->queue))
++		return -EBUSY;
++
++	/* The sensor's mode follows when it does not cover the request. */
++	rkisp3_isp_set_sensor_mode(stream->isp, f->fmt.pix_mp.width, f->fmt.pix_mp.height);
++	stream->fmt = rkisp3_adjust_fmt(stream, &f->fmt.pix_mp);
++	stream->pixm = f->fmt.pix_mp;
++	return 0;
++}
++
++/* The selection targets of the node: what the ISP takes (the sensor's
++ * mode, in its multiple of 16 pixels and 8 lines) and what it writes. */
++static int rkisp3_g_selection(struct file *file, void *fh, struct v4l2_selection *sel)
++{
++	struct rkisp3_stream *stream = video_drvdata(file);
++
++	if (sel->type != stream->queue.type)
++		return -EINVAL;
++	sel->r.left = 0;
++	sel->r.top = 0;
++	switch (sel->target) {
++	case V4L2_SEL_TGT_CROP:
++	case V4L2_SEL_TGT_CROP_BOUNDS:
++	case V4L2_SEL_TGT_CROP_DEFAULT:
++		if (!vb2_is_busy(&stream->queue))
++			rkisp3_update_sink_fmt(stream->isp);
++		sel->r.width = ALIGN_DOWN(stream->isp->sink_fmt.width, 16);
++		sel->r.height = ALIGN_DOWN(stream->isp->sink_fmt.height, 8);
++		break;
++	case V4L2_SEL_TGT_COMPOSE:
++	case V4L2_SEL_TGT_COMPOSE_DEFAULT:
++		sel->r.width = stream->pixm.width;
++		sel->r.height = stream->pixm.height;
++		break;
++	default:
++		return -EINVAL;
++	}
++	return 0;
++}
++
++static int rkisp3_try_fmt(struct file *file, void *priv, struct v4l2_format *f)
++{
++	rkisp3_adjust_fmt(video_drvdata(file), &f->fmt.pix_mp);
++	return 0;
++}
++
++static int rkisp3_log_status(struct file *file, void *priv)
++{
++	struct rkisp3_stream *stream = video_drvdata(file);
++	struct rkisp3 *isp = stream->isp;
++
++	dev_info(isp->dev, "%s: %ux%u %c%c%c%c, %u planes, %s, %s\n", stream->name,
++		 stream->pixm.width, stream->pixm.height,
++		 stream->pixm.pixelformat & 0xff, (stream->pixm.pixelformat >> 8) & 0xff,
++		 (stream->pixm.pixelformat >> 16) & 0xff, (stream->pixm.pixelformat >> 24) & 0xff,
++		 stream->pixm.num_planes, stream->streaming ? "streaming" : "idle",
++		 isp->powered ? "powered" : "off");
++	return 0;
++}
++
++static const struct v4l2_ioctl_ops rkisp3_ioctl_ops = {
++	.vidioc_querycap = rkisp3_querycap,
++	.vidioc_enum_fmt_vid_cap = rkisp3_enum_fmt,
++	.vidioc_g_fmt_vid_cap_mplane = rkisp3_g_fmt,
++	.vidioc_s_fmt_vid_cap_mplane = rkisp3_s_fmt,
++	.vidioc_try_fmt_vid_cap_mplane = rkisp3_try_fmt,
++	.vidioc_g_selection = rkisp3_g_selection,
++	.vidioc_reqbufs = vb2_ioctl_reqbufs,
++	.vidioc_querybuf = vb2_ioctl_querybuf,
++	.vidioc_qbuf = vb2_ioctl_qbuf,
++	.vidioc_dqbuf = vb2_ioctl_dqbuf,
++	.vidioc_expbuf = vb2_ioctl_expbuf,
++	.vidioc_create_bufs = vb2_ioctl_create_bufs,
++	.vidioc_prepare_buf = vb2_ioctl_prepare_buf,
++	.vidioc_streamon = vb2_ioctl_streamon,
++	.vidioc_streamoff = vb2_ioctl_streamoff,
++	.vidioc_log_status = rkisp3_log_status,
++};
++
++static int rkisp3_open(struct file *file)
++{
++	struct rkisp3_stream *stream = video_drvdata(file);
++
++	/*
++	 * User space drives the sensor from this node and looks for its
++	 * controls as soon as it has the node open.  The sensor binds after
++	 * the node is registered when both are built in, so its controls
++	 * join here and not only at a stream start.
++	 */
++	rkisp3_add_sensor_controls(stream);
++	return v4l2_fh_open(file);
++}
++
++static const struct v4l2_file_operations rkisp3_fops = {
++	.owner = THIS_MODULE,
++	.open = rkisp3_open,
++	.release = vb2_fop_release,
++	.poll = vb2_fop_poll,
++	.mmap = vb2_fop_mmap,
++	.unlocked_ioctl = video_ioctl2,
++};
++
++/* ---- registration ----------------------------------------------------------*/
++
++static int rkisp3_register_stream(struct rkisp3 *isp, struct rkisp3_stream *stream)
++{
++	struct vb2_queue *q = &stream->queue;
++	struct video_device *vdev = &stream->vdev;
++	int ret;
++
++	stream->isp = isp;
++	mutex_init(&stream->lock);
++	spin_lock_init(&stream->qlock);
++	INIT_LIST_HEAD(&stream->bufs);
++
++	struct v4l2_pix_format_mplane pixm = {
++		.width = 1920,
++		.height = 1080,
++	};
++
++	stream->fmt = rkisp3_adjust_fmt(stream, &pixm);
++	stream->pixm = pixm;
++
++	ret = v4l2_ctrl_handler_init(&stream->ctrl_handler, 12);
++	if (ret)
++		goto err_destroy_lock;
++
++	/* The image parameters of the ISP are set through this node as well. */
++	v4l2_ctrl_add_handler(&stream->ctrl_handler, &isp->ctrl_handler, NULL, false);
++	ret = stream->ctrl_handler.error;
++	if (ret)
++		goto err_free_ctrls;
++
++	q->type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
++	q->io_modes = VB2_MMAP | VB2_DMABUF;
++	q->ops = &rkisp3_vb2_ops;
++	q->mem_ops = &vb2_dma_contig_memops;
++	q->dev = isp->dev;
++	q->drv_priv = stream;
++	q->buf_struct_size = sizeof(struct rkisp3_buffer);
++	q->timestamp_flags = V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC;
++	q->lock = &stream->lock;
++	q->min_reqbufs_allocation = 3;
++	/*
++	 * The ISP's DMA is not coherent with the CPU caches, so the default
++	 * mapping of the buffers is not cacheable.  Let user space ask for
++	 * cacheable buffers (V4L2_MEMORY_FLAG_NON_COHERENT); vb2 then syncs
++	 * the caches around the DMA.
++	 */
++	q->allow_cache_hints = true;
++	ret = vb2_queue_init(q);
++	if (ret)
++		goto err_free_ctrls;
++
++	stream->pad.flags = MEDIA_PAD_FL_SINK;
++	ret = media_entity_pads_init(&vdev->entity, 1, &stream->pad);
++	if (ret)
++		goto err_free_ctrls;
++
++	strscpy(vdev->name, stream->name, sizeof(vdev->name));
++	vdev->v4l2_dev = &isp->v4l2_dev;
++	vdev->fops = &rkisp3_fops;
++	vdev->ioctl_ops = &rkisp3_ioctl_ops;
++	vdev->release = video_device_release_empty;
++	vdev->lock = &stream->lock;
++	vdev->queue = q;
++	vdev->ctrl_handler = &stream->ctrl_handler;
++	vdev->device_caps = V4L2_CAP_VIDEO_CAPTURE_MPLANE | V4L2_CAP_STREAMING;
++	vdev->vfl_dir = VFL_DIR_RX;
++	video_set_drvdata(vdev, stream);
++
++	ret = video_register_device(vdev, VFL_TYPE_VIDEO, -1);
++	if (ret)
++		goto err_cleanup_entity;
++
++	ret = media_create_pad_link(&isp->sd.entity, RKISP3_PAD_SOURCE, &vdev->entity, 0,
++				    MEDIA_LNK_FL_ENABLED | MEDIA_LNK_FL_IMMUTABLE);
++	if (ret)
++		goto err_unregister_video;
++
++	return 0;
++
++err_unregister_video:
++	video_unregister_device(vdev);
++err_cleanup_entity:
++	media_entity_cleanup(&vdev->entity);
++err_free_ctrls:
++	v4l2_ctrl_handler_free(&stream->ctrl_handler);
++err_destroy_lock:
++	mutex_destroy(&stream->lock);
++	return ret;
++}
++
++static void rkisp3_unregister_stream(struct rkisp3_stream *stream)
++{
++	video_unregister_device(&stream->vdev);
++	media_entity_cleanup(&stream->vdev.entity);
++	v4l2_ctrl_handler_free(&stream->ctrl_handler);
++	mutex_destroy(&stream->lock);
++}
++
++int rkisp3_capture_register(struct rkisp3 *isp)
++{
++	isp->mainpath.name = "rkisp3_mainpath";
++	return rkisp3_register_stream(isp, &isp->mainpath);
++}
++
++void rkisp3_capture_unregister(struct rkisp3 *isp)
++{
++	rkisp3_unregister_stream(&isp->mainpath);
++}
+--- /dev/null
++++ b/drivers/media/platform/rockchip/rkisp3/rkisp3-dev.c
+@@ -0,0 +1,391 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Rockchip RK3588 ISP driver
++ *
++ * The SoC has two ISPs.  Each takes the raw frames of a sensor as the
++ * capture front end (VICAP) hands them over, and writes the processed image
++ * to memory through its mainpath.  The sensor sits behind a MIPI CSI-2 host,
++ * which v4l2-async binds to the sink of the ISP; when streaming starts the
++ * ISP asks VICAP for the "online" path of that host.
++ *
++ * The ISP and its IOMMU are in one power domain.  The resets of the ISP also
++ * reset the IOMMU, which rk-iommu enables only in its own runtime resume, so
++ * they are pulsed while the IOMMU is suspended: when the first stream after
++ * an idle period powers the ISP up.
++ */
++
++#include <linux/clk.h>
++#include <linux/delay.h>
++#include <linux/interrupt.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/of_platform.h>
++#include <linux/platform_device.h>
++#include <linux/pm_runtime.h>
++
++#include <media/v4l2-async.h>
++#include <media/v4l2-device.h>
++#include <media/v4l2-fwnode.h>
++#include <media/v4l2-mc.h>
++
++#include "rkisp3.h"
++
++/* The rate of the core clock: enough for both sensors of the board at 30
++ * frames a second (the data rate of a 175 MHz pixel clock in RAW10 is 220
++ * MB/s; the ISP is run a quarter above what it has to swallow). */
++#define RKISP3_CORE_CLK_RATE	300000000
++
++static const struct of_device_id rkisp3_of_match[] = {
++	{ .compatible = "rockchip,rk3588-isp" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, rkisp3_of_match);
++
++/* Bring-up trace of the first frames of every stream: where they went and
++ * what the write interface latched. */
++bool rkisp3_trace = true;
++module_param_named(trace, rkisp3_trace, bool, 0644);
++MODULE_PARM_DESC(trace, "log the buffers of the first frames of every stream");
++unsigned int rkisp3_slack_mb;
++module_param_named(slack_mb, rkisp3_slack_mb, uint, 0644);
++MODULE_PARM_DESC(slack_mb, "MiB of room past the last plane of every buffer (bring-up)");
++
++/* ---- power, clocks and resets ----------------------------------------------*/
++
++int rkisp3_power_on(struct rkisp3 *isp)
++{
++	unsigned int i;
++	int ret;
++
++	if (isp->powered)
++		return 0;
++
++	/*
++	 * Pulse the ISP resets before powering the domain (and the IOMMU
++	 * supplier in it) up: a reset after rk_iommu_enable() would clear
++	 * the paging configuration and the writes of the mainpath would go
++	 * straight to the physical addresses.  The IOMMU only enables paging
++	 * when its own device is resumed, and that device idles from a work
++	 * item once this one has suspended, so wait until it has; if it has
++	 * not, the core runs without the reset.
++	 */
++	for (i = 0; i < 200 && isp->iommu_dev && !pm_runtime_suspended(isp->iommu_dev); i++)
++		usleep_range(1000, 2000);
++
++	if (isp->rsts) {
++		if (!isp->iommu_dev || pm_runtime_suspended(isp->iommu_dev)) {
++			reset_control_assert(isp->rsts);
++			udelay(5);
++			reset_control_deassert(isp->rsts);
++		} else {
++			dev_warn(isp->dev, "the IOMMU stayed active, core not reset\n");
++		}
++	}
++
++	ret = pm_runtime_resume_and_get(isp->dev);
++	if (ret)
++		return ret;
++
++	ret = clk_bulk_prepare_enable(isp->num_clks, isp->clks);
++	if (ret) {
++		pm_runtime_put(isp->dev);
++		return ret;
++	}
++
++	clk_set_rate(isp->core_clk, RKISP3_CORE_CLK_RATE);
++
++	isp->powered = true;
++	return 0;
++}
++
++void rkisp3_power_off(struct rkisp3 *isp)
++{
++	if (!isp->powered)
++		return;
++
++	clk_bulk_disable_unprepare(isp->num_clks, isp->clks);
++	pm_runtime_put(isp->dev);
++	isp->powered = false;
++}
++
++/* ---- the input: VICAP and the CSI-2 host with its sensor --------------------*/
++
++int rkisp3_input_start(struct rkisp3 *isp)
++{
++	int ret;
++
++	/* The capture front end forwards the sensor's frames to this ISP,
++	 * then the CSI-2 host and with it the sensor start. */
++	ret = rk_vicap_to_isp_enable(isp->vicap, isp->csi_index, isp->index,
++				     isp->sink_fmt.width, isp->sink_fmt.height);
++	if (ret)
++		return ret;
++
++	ret = v4l2_subdev_call(isp->src_sd, video, s_stream, 1);
++	if (ret && ret != -ENOIOCTLCMD) {
++		rk_vicap_to_isp_disable(isp->vicap, isp->csi_index, isp->index);
++		return ret;
++	}
++
++	return 0;
++}
++
++void rkisp3_input_stop(struct rkisp3 *isp)
++{
++	v4l2_subdev_call(isp->src_sd, video, s_stream, 0);
++	rk_vicap_to_isp_disable(isp->vicap, isp->csi_index, isp->index);
++}
++
++/* ---- v4l2-async -------------------------------------------------------------*/
++
++static int rkisp3_notify_bound(struct v4l2_async_notifier *notifier,
++			       struct v4l2_subdev *sd,
++			       struct v4l2_async_connection *asc)
++{
++	struct rkisp3 *isp = container_of(notifier, struct rkisp3, notifier);
++	unsigned int pad;
++
++	for (pad = 0; pad < sd->entity.num_pads; pad++) {
++		if (sd->entity.pads[pad].flags & MEDIA_PAD_FL_SOURCE)
++			break;
++	}
++	if (pad == sd->entity.num_pads)
++		return dev_err_probe(isp->dev, -EINVAL, "%s has no source pad\n", sd->name);
++
++	isp->src_sd = sd;
++
++	return media_create_pad_link(&sd->entity, pad, &isp->sd.entity, RKISP3_PAD_SINK,
++				     MEDIA_LNK_FL_ENABLED);
++}
++
++static void rkisp3_notify_unbind(struct v4l2_async_notifier *notifier,
++				 struct v4l2_subdev *sd,
++				 struct v4l2_async_connection *asc)
++{
++	struct rkisp3 *isp = container_of(notifier, struct rkisp3, notifier);
++
++	if (isp->src_sd == sd)
++		isp->src_sd = NULL;
++}
++
++static const struct v4l2_async_notifier_operations rkisp3_notify_ops = {
++	.bound = rkisp3_notify_bound,
++	.unbind = rkisp3_notify_unbind,
++};
++
++/* The CSI-2 host at the sink endpoint of the device tree is the input. */
++static int rkisp3_async_register(struct rkisp3 *isp)
++{
++	struct rkisp3_asc *asc;
++	struct fwnode_handle *ep;
++	int ret;
++
++	v4l2_async_nf_init(&isp->notifier, &isp->v4l2_dev);
++	isp->notifier.ops = &rkisp3_notify_ops;
++
++	ep = fwnode_graph_get_endpoint_by_id(dev_fwnode(isp->dev), 0, 0, 0);
++	if (!ep)
++		return dev_err_probe(isp->dev, -ENODEV, "no input endpoint\n");
++
++	asc = v4l2_async_nf_add_fwnode_remote(&isp->notifier, ep, struct rkisp3_asc);
++	fwnode_handle_put(ep);
++	if (IS_ERR(asc))
++		return PTR_ERR(asc);
++
++	ret = v4l2_async_nf_register(&isp->notifier);
++	if (ret)
++		v4l2_async_nf_cleanup(&isp->notifier);
++
++	return ret;
++}
++
++/* ---- probe and remove -------------------------------------------------------*/
++
++static irqreturn_t rkisp3_mi_irq(int irq, void *dev)
++{
++	rkisp3_capture_irq(dev);
++	return IRQ_HANDLED;
++}
++
++static int rkisp3_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct device_node *np;
++	struct rkisp3 *isp;
++	struct resource *res;
++	resource_size_t base;
++	u32 index;
++	int ret;
++
++	res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
++	if (!res)
++		return dev_err_probe(dev, -ENODEV, "no registers\n");
++	base = res->start;
++
++	/* Which of the two ISPs this is, by its address. */
++	if (base == 0xfdcb0000U) {
++		index = 0;
++	} else if (base == 0xfdcc0000U) {
++		index = 1;
++	} else {
++		return dev_err_probe(dev, -EINVAL, "not the address of an ISP\n");
++	}
++
++	isp = devm_kzalloc(dev, sizeof(*isp), GFP_KERNEL);
++	if (!isp)
++		return -ENOMEM;
++
++	isp->dev = dev;
++	isp->index = index;
++	platform_set_drvdata(pdev, isp);
++
++	isp->base = devm_platform_ioremap_resource(pdev, 0);
++	if (IS_ERR(isp->base))
++		return dev_err_probe(dev, PTR_ERR(isp->base), "failed to map registers\n");
++
++	ret = device_property_read_u32(dev, "rockchip,csi-index", &isp->csi_index);
++	if (ret)
++		return dev_err_probe(dev, ret, "missing rockchip,csi-index\n");
++
++	isp->vicap = rk_vicap_get(dev, "rockchip,vicap");
++	if (IS_ERR(isp->vicap))
++		return dev_err_probe(dev, PTR_ERR(isp->vicap), "failed to get VICAP\n");
++
++	np = of_parse_phandle(dev->of_node, "iommus", 0);
++	if (np) {
++		struct platform_device *iommu = of_find_device_by_node(np);
++
++		if (iommu) {
++			isp->iommu_dev = get_device(&iommu->dev);
++			platform_device_put(iommu);
++		}
++		of_node_put(np);
++	}
++
++	isp->num_clks = devm_clk_bulk_get_all(dev, &isp->clks);
++	if (isp->num_clks < 0) {
++		ret = isp->num_clks;
++		goto err_put_vicap;
++	}
++	isp->core_clk = devm_clk_get(dev, "core");
++	if (IS_ERR(isp->core_clk)) {
++		ret = PTR_ERR(isp->core_clk);
++		goto err_put_vicap;
++	}
++
++	/* The resets are optional: without them the block is taken as the
++	 * power domain leaves it. */
++	isp->rsts = devm_reset_control_array_get_optional_exclusive(dev);
++	if (IS_ERR(isp->rsts)) {
++		ret = dev_err_probe(dev, PTR_ERR(isp->rsts), "failed to get resets\n");
++		goto err_put_iommu;
++	}
++
++	ret = devm_request_irq(dev, platform_get_irq_byname(pdev, "isp"), rkisp3_isp_irq, 0,
++			       dev_name(dev), isp);
++	if (ret < 0) {
++		ret = dev_err_probe(dev, ret, "failed to get the ISP irq\n");
++		goto err_put_iommu;
++	}
++	ret = devm_request_irq(dev, platform_get_irq_byname(pdev, "mi"), rkisp3_mi_irq, 0,
++			       dev_name(dev), isp);
++	if (ret < 0) {
++		ret = dev_err_probe(dev, ret, "failed to get the write interface irq\n");
++		goto err_put_iommu;
++	}
++
++	mutex_init(&isp->stream_lock);
++
++	snprintf(isp->mdev.model, sizeof(isp->mdev.model), "rkisp%u", isp->index);
++	isp->mdev.dev = dev;
++	media_device_init(&isp->mdev);
++
++	snprintf(isp->v4l2_dev.name, sizeof(isp->v4l2_dev.name), "rkisp%u", isp->index);
++	isp->v4l2_dev.mdev = &isp->mdev;
++	isp->v4l2_dev.dev = dev;
++	ret = v4l2_device_register(dev, &isp->v4l2_dev);
++	if (ret) {
++		dev_err_probe(dev, ret, "failed to register the v4l2 device\n");
++		goto err_media_cleanup;
++	}
++
++	ret = rkisp3_isp_register(isp);
++	if (ret)
++		goto err_v4l2_unregister;
++
++	ret = rkisp3_capture_register(isp);
++	if (ret)
++		goto err_isp_unregister;
++
++	/* User space sets the sensor's mode through the ISP subdev's node. */
++	ret = v4l2_device_register_subdev_nodes(&isp->v4l2_dev);
++	if (ret)
++		goto err_capture_unregister;
++
++	ret = media_device_register(&isp->mdev);
++	if (ret) {
++		dev_err_probe(dev, ret, "failed to register the media device\n");
++		goto err_capture_unregister;
++	}
++
++	ret = rkisp3_async_register(isp);
++	if (ret)
++		goto err_media_unregister;
++
++	pm_runtime_enable(dev);
++
++	dev_info(dev, "ISP%u registered, sensor on CSI host %u\n", isp->index, isp->csi_index);
++
++	return 0;
++
++err_media_unregister:
++	media_device_unregister(&isp->mdev);
++err_capture_unregister:
++	rkisp3_capture_unregister(isp);
++err_isp_unregister:
++	rkisp3_isp_unregister(isp);
++err_v4l2_unregister:
++	v4l2_device_unregister(&isp->v4l2_dev);
++err_media_cleanup:
++	media_device_cleanup(&isp->mdev);
++	mutex_destroy(&isp->stream_lock);
++err_put_iommu:
++	if (isp->iommu_dev)
++		put_device(isp->iommu_dev);
++err_put_vicap:
++	rk_vicap_put(isp->vicap);
++	return ret;
++}
++
++static void rkisp3_remove(struct platform_device *pdev)
++{
++	struct rkisp3 *isp = platform_get_drvdata(pdev);
++
++	pm_runtime_disable(isp->dev);
++	v4l2_async_nf_unregister(&isp->notifier);
++	v4l2_async_nf_cleanup(&isp->notifier);
++	media_device_unregister(&isp->mdev);
++	rkisp3_capture_unregister(isp);
++	rkisp3_isp_unregister(isp);
++	v4l2_device_unregister(&isp->v4l2_dev);
++	media_device_cleanup(&isp->mdev);
++	mutex_destroy(&isp->stream_lock);
++	if (isp->iommu_dev)
++		put_device(isp->iommu_dev);
++	rk_vicap_put(isp->vicap);
++}
++
++static struct platform_driver rkisp3_driver = {
++	.probe = rkisp3_probe,
++	.remove = rkisp3_remove,
++	.driver = {
++		.name = RKISP3_DRIVER_NAME,
++		.of_match_table = rkisp3_of_match,
++	},
++};
++
++module_platform_driver(rkisp3_driver);
++
++MODULE_DESCRIPTION("Rockchip RK3588 ISP driver");
++MODULE_AUTHOR("The LineageOS Project");
++MODULE_LICENSE("GPL");
+--- /dev/null
++++ b/drivers/media/platform/rockchip/rkisp3/rkisp3-isp.c
+@@ -0,0 +1,407 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Rockchip RK3588 ISP: the ISP subdevice
++ *
++ * The ISP subdevice is the image processing part of the pipeline.  Its sink
++ * takes the raw Bayer frames the capture front end hands over (the sensor's
++ * frames: the format is the sensor's and is asked from it through the
++ * CSI-2 host), its source pad has the processed image for the video nodes.
++ *
++ * The ISP takes the pixels as they come from the capture front end and
++ * keeps its configuration in shadow registers, which become active at a
++ * frame boundary: the driver writes the whole configuration before the
++ * core is enabled, so the first frame already runs with it.
++ */
++
++#include <linux/delay.h>
++#include <linux/interrupt.h>
++#include <linux/pm_runtime.h>
++
++#include <media/v4l2-mc.h>
++#include <media/v4l2-subdev.h>
++
++#include "rkisp3.h"
++#include "rkisp3-regs.h"
++
++/* The bayer order of the input in the register's encoding. */
++int rkisp3_bayer_pattern(u32 code)
++{
++	switch (code) {
++	case MEDIA_BUS_FMT_SRGGB10_1X10:
++		return 0;
++	case MEDIA_BUS_FMT_SGRBG10_1X10:
++		return 1;
++	case MEDIA_BUS_FMT_SGBRG10_1X10:
++		return 2;
++	case MEDIA_BUS_FMT_SBGGR10_1X10:
++		return 3;
++	default:
++		return -EINVAL;
++	}
++}
++
++/* The ISP has no format of its own: its input is what the capture front end
++ * delivers.  The format is kept for the pads and for the registers. */
++static void rkisp3_isp_store_fmt(struct rkisp3 *isp, struct v4l2_subdev_state *state,
++				 const struct v4l2_mbus_framefmt *fmt)
++{
++	*v4l2_subdev_state_get_format(state, RKISP3_PAD_SINK, 0) = *fmt;
++	*v4l2_subdev_state_get_format(state, RKISP3_PAD_SOURCE, 0) = *fmt;
++	isp->sink_fmt = *fmt;
++}
++
++static int rkisp3_isp_set_fmt(struct v4l2_subdev *sd, struct v4l2_subdev_state *state,
++			      struct v4l2_subdev_format *fmt)
++{
++	struct rkisp3 *isp = sd_to_isp(sd);
++	struct v4l2_mbus_framefmt *format;
++	int ret;
++
++	/* The source pad carries what the sink takes: there is nothing to set. */
++	if (fmt->pad != RKISP3_PAD_SINK)
++		return v4l2_subdev_get_fmt(sd, state, fmt);
++
++	if (rkisp3_bayer_pattern(fmt->format.code) < 0)
++		return -EINVAL;
++
++	fmt->format.field = V4L2_FIELD_NONE;
++	fmt->format.colorspace = V4L2_COLORSPACE_RAW;
++
++	/* The sensor decides the size: the request reaches it through the
++	 * capture front end, and what comes back is the format. */
++	if (fmt->which == V4L2_SUBDEV_FORMAT_ACTIVE && isp->src_sd) {
++		struct v4l2_subdev_format upstream = {
++			.pad = 0,
++			.which = V4L2_SUBDEV_FORMAT_ACTIVE,
++			.format = fmt->format,
++		};
++
++		ret = v4l2_subdev_call_state_active(isp->src_sd, pad, set_fmt, &upstream);
++		if (ret)
++			return ret;
++		fmt->format = upstream.format;
++		if (rkisp3_bayer_pattern(fmt->format.code) < 0)
++			return -EINVAL;
++	}
++
++	if (fmt->which == V4L2_SUBDEV_FORMAT_ACTIVE) {
++		rkisp3_isp_store_fmt(isp, state, &fmt->format);
++	} else {
++		format = v4l2_subdev_state_get_format(state, fmt->pad, fmt->stream);
++		if (!format)
++			return -EINVAL;
++		*format = fmt->format;
++	}
++
++	return 0;
++}
++
++/*
++ * The link from the capture front end takes whatever that one has, also
++ * when user space set no format on this subdevice: the ISP follows the
++ * sensor.
++ */
++static int rkisp3_isp_link_validate(struct v4l2_subdev *sd, struct media_link *link,
++				    struct v4l2_subdev_format *source_fmt,
++				    struct v4l2_subdev_format *sink_fmt)
++{
++	struct rkisp3 *isp = sd_to_isp(sd);
++	struct v4l2_subdev_state *state;
++
++	if (rkisp3_bayer_pattern(source_fmt->format.code) < 0)
++		return -EPIPE;
++
++	/* The framework holds the active states of both ends while it
++	 * validates a link: this one is locked here. */
++	state = v4l2_subdev_get_unlocked_active_state(sd);
++	rkisp3_isp_store_fmt(isp, state, &source_fmt->format);
++
++	return 0;
++}
++
++/*
++ * Asks the sensor for the mode nearest to |width| x |height|: the request
++ * goes through the capture front end, which passes it on and keeps the
++ * sensor's answer.  The sensor switches down as well as up (the OV8858 has
++ * a binned mode of half its size for outputs that fit into it), and what it
++ * answered is the frame the ISP takes.  User space that opens only the video
++ * node gets the right mode with its format this way.
++ */
++int rkisp3_isp_set_sensor_mode(struct rkisp3 *isp, u32 width, u32 height)
++{
++	struct v4l2_subdev_format upstream = {
++		.pad = 0,
++		.which = V4L2_SUBDEV_FORMAT_ACTIVE,
++		.format = isp->sink_fmt,
++	};
++	int ret;
++
++	/* With no sensor bound the request cannot travel. */
++	if (!isp->src_sd)
++		return 0;
++	upstream.format.width = width;
++	upstream.format.height = height;
++	ret = v4l2_subdev_call_state_active(isp->src_sd, pad, set_fmt, &upstream);
++	if (ret)
++		return ret;
++	if (rkisp3_bayer_pattern(upstream.format.code) >= 0)
++		isp->sink_fmt = upstream.format;
++	return 0;
++}
++
++static int rkisp3_isp_s_stream(struct v4l2_subdev *sd, int enable)
++{
++	struct rkisp3 *isp = sd_to_isp(sd);
++
++	/* v4l2_subdev_call() has the stream lock of the subdev held for us. */
++	if (enable)
++		rkisp3_isp_enable(isp);
++	else
++		rkisp3_isp_disable(isp);
++
++	return 0;
++}
++
++static const struct v4l2_subdev_pad_ops rkisp3_isp_pad_ops = {
++	.set_fmt = rkisp3_isp_set_fmt,
++	.get_fmt = v4l2_subdev_get_fmt,
++	.link_validate = rkisp3_isp_link_validate,
++};
++
++static const struct v4l2_subdev_video_ops rkisp3_isp_video_ops = {
++	.s_stream = rkisp3_isp_s_stream,
++};
++
++static const struct v4l2_subdev_ops rkisp3_isp_ops = {
++	.pad = &rkisp3_isp_pad_ops,
++	.video = &rkisp3_isp_video_ops,
++};
++
++static const struct media_entity_operations rkisp3_isp_entity_ops = {
++	.link_validate = v4l2_subdev_link_validate,
++};
++
++/* ---- the hardware ----------------------------------------------------------*/
++
++/*
++ * The frame the ISP takes: the whole input.  The ISP wants the frame in a
++ * multiple of 16 pixels and 8 lines, so a sensor mode that is not loses the
++ * rest at its bottom right corner.
++ */
++static void rkisp3_config_input(struct rkisp3 *isp)
++{
++	u32 width, height;
++	int pattern;
++
++	pattern = rkisp3_bayer_pattern(isp->sink_fmt.code);
++	if (pattern < 0)
++		pattern = 3;
++	width = ALIGN_DOWN(isp->sink_fmt.width, 16);
++	height = ALIGN_DOWN(isp->sink_fmt.height, 8);
++
++	rkisp3_write(isp, RKISP3_ISP_ACQ_PROP, RKISP3_ACQ_PROP_BAYER_PAT(pattern));
++	rkisp3_write(isp, RKISP3_ISP_ACQ_NR_FRAMES, 0);
++	rkisp3_write(isp, RKISP3_ISP_ACQ_H_OFFS, 0);
++	rkisp3_write(isp, RKISP3_ISP_ACQ_V_OFFS, 0);
++	rkisp3_write(isp, RKISP3_ISP_ACQ_H_SIZE, width);
++	rkisp3_write(isp, RKISP3_ISP_ACQ_V_SIZE, height);
++
++	rkisp3_write(isp, RKISP3_ISP_OUT_H_OFFS, 0);
++	rkisp3_write(isp, RKISP3_ISP_OUT_V_OFFS, 0);
++	rkisp3_write(isp, RKISP3_ISP_OUT_H_SIZE, width);
++	rkisp3_write(isp, RKISP3_ISP_OUT_V_SIZE, height);
++
++	/* The image stabilisation block is off; it still wants the window. */
++	rkisp3_write(isp, RKISP3_IS_H_OFFS, 0);
++	rkisp3_write(isp, RKISP3_IS_V_OFFS, 0);
++	rkisp3_write(isp, RKISP3_IS_H_SIZE, width);
++	rkisp3_write(isp, RKISP3_IS_V_SIZE, height);
++}
++
++/*
++ * RGB to YCbCr, BT.601, with the full range selected in the control
++ * register: the nine coefficients in Q7, twos complement, rows Y, Cb, Cr.
++ */
++static const u16 rkisp3_csm_bt601[9] = {
++	0x026, 0x04b, 0x00f, 0x1ea, 0x1d6, 0x040, 0x040, 0x1ca, 0x1f6,
++};
++
++static void rkisp3_config_csm(struct rkisp3 *isp)
++{
++	unsigned int i;
++
++	for (i = 0; i < 9; i++)
++		rkisp3_write(isp, RKISP3_ISP_CC_COEFF(i), rkisp3_csm_bt601[i]);
++}
++
++void rkisp3_isp_enable(struct rkisp3 *isp)
++{
++	u32 ctrl;
++
++	/* Everything the pipeline passes through runs. */
++	rkisp3_write(isp, RKISP3_VI_ISP_CLK_CTRL,
++		     RKISP3_VI_ISP_CLK_CTRL_3A | RKISP3_VI_ISP_CLK_CTRL_RAW);
++	rkisp3_write(isp, RKISP3_ICCL,
++		     RKISP3_ICCL_ISP | RKISP3_ICCL_CP | RKISP3_ICCL_MRSZ |
++		     RKISP3_ICCL_SRSZ | RKISP3_ICCL_JPEG | RKISP3_ICCL_MI |
++		     RKISP3_ICCL_IE | RKISP3_ICCL_SIMP | RKISP3_ICCL_SMIA |
++		     RKISP3_ICCL_MIPI | RKISP3_ICCL_DCROP | RKISP3_ICCL_MPFBC);
++	rkisp3_set(isp, RKISP3_SW_CFG, RKISP3_SW_CFG_ACK_FRM_PRO_DIS);
++
++	/* The input comes from the capture front end, one frame at a time. */
++	rkisp3_write(isp, RKISP3_CSI2RX_CTRL0, 0);
++	rkisp3_write(isp, RKISP3_HDRMGE_CTRL, 0);
++	rkisp3_write(isp, RKISP3_CSI2RX_FPN_CTRL, 0);
++	rkisp3_set(isp, RKISP3_CSI2RX_MASK_STAT,
++		   RKISP3_CSI2RX_MASK_STAT_RAW_RD_SIZE_ERR |
++		   RKISP3_CSI2RX_MASK_STAT_MIPI_DROP_FRM);
++
++	/* The mainpath takes its pixels through the main resizer. */
++	rkisp3_set(isp, RKISP3_VI_DPCL,
++		   RKISP3_VI_DPCL_MP_MUX_MRSZ_MI | RKISP3_VI_DPCL_CHAN_MODE_MP |
++		   RKISP3_VI_DPCL_IF_SEL_MIPI);
++
++	/* The core: a bayer frame goes in, YUV comes out in the full range. */
++	rkisp3_write(isp, RKISP3_DEBAYER_CTRL,
++		     RKISP3_DEBAYER_EN | RKISP3_DEBAYER_FILTER_G_EN |
++		     RKISP3_DEBAYER_FILTER_C_EN);
++	ctrl = RKISP3_ISP_CTRL_MODE_BAYER_YUV | RKISP3_ISP_CTRL_CSM_Y_FULL |
++	       RKISP3_ISP_CTRL_CSM_C_FULL;
++	rkisp3_write(isp, RKISP3_ISP_CTRL, ctrl);
++	rkisp3_config_input(isp);
++	rkisp3_config_csm(isp);
++	/* The parameters go in before the core runs; the gains turn their
++	 * block on in the control register. */
++	rkisp3_params_apply(isp);
++	rkisp3_set(isp, RKISP3_ISP_IMSC,
++		   RKISP3_ISP_FRAME | RKISP3_ISP_V_START | RKISP3_ISP_DATA_LOSS |
++		   RKISP3_ISP_PIC_SIZE_ERROR | RKISP3_ISP_LSC_LUT_ERR);
++
++	/*
++	 * The frame-end interrupt needs the "inform" bit, and the
++	 * configuration is latched at every frame boundary from now on.
++	 */
++	rkisp3_set(isp, RKISP3_ISP_CTRL,
++		   RKISP3_ISP_CTRL_ENABLE | RKISP3_ISP_CTRL_INFORM_ENABLE |
++		   RKISP3_ISP_CTRL_CFG_UPD_PERMANENT | RKISP3_ISP_CTRL_CFG_UPD);
++}
++
++void rkisp3_isp_disable(struct rkisp3 *isp)
++{
++	unsigned int i;
++
++	rkisp3_update(isp, RKISP3_ISP_CTRL,
++		      RKISP3_ISP_CTRL_INFORM_ENABLE | RKISP3_ISP_CTRL_ENABLE, 0);
++
++	/*
++	 * With no line being processed the core is off at once; otherwise
++	 * wait for the frame in progress to end (a frame takes 33 ms).
++	 */
++	if (rkisp3_read(isp, RKISP3_ISP_DEBUG2)) {
++		for (i = 0; i < 500; i++) {
++			if (rkisp3_read(isp, RKISP3_ISP_RIS) & RKISP3_ISP_OFF)
++				break;
++			udelay(200);
++		}
++		if (i == 500)
++			dev_warn(isp->dev, "the ISP did not stop\n");
++	}
++	rkisp3_set(isp, RKISP3_ISP_CTRL, RKISP3_ISP_CTRL_CFG_UPD);
++
++	rkisp3_write(isp, RKISP3_ISP_IMSC, 0);
++	rkisp3_write(isp, RKISP3_ISP_ICR, ~0);
++	rkisp3_write(isp, RKISP3_CSI2RX_CSI2_RESETN, 0);
++}
++
++irqreturn_t rkisp3_isp_irq(int irq, void *dev)
++{
++	struct rkisp3 *isp = dev;
++	u32 status = rkisp3_read(isp, RKISP3_ISP_MIS);
++	u32 errors = status & (RKISP3_ISP_DATA_LOSS | RKISP3_ISP_PIC_SIZE_ERROR |
++			       RKISP3_ISP_LSC_LUT_ERR);
++
++	if (!status)
++		return IRQ_NONE;
++
++	rkisp3_write(isp, RKISP3_ISP_ICR, status);
++
++	if (errors) {
++		dev_err_ratelimited(isp->dev, "ISP error, status 0x%08x, error 0x%08x\n",
++				    errors, rkisp3_read(isp, RKISP3_ISP_ERR));
++		rkisp3_write(isp, RKISP3_ISP_ERR_CLR, ~0);
++	}
++
++	/* A new frame starts: the one before it is in memory. */
++	if (status & RKISP3_ISP_V_START)
++		rkisp3_capture_frame_start(isp);
++	if (status & RKISP3_ISP_FRAME)
++		rkisp3_capture_frame_end(isp);
++
++	return IRQ_HANDLED;
++}
++
++/* ---- registration ----------------------------------------------------------*/
++
++int rkisp3_isp_register(struct rkisp3 *isp)
++{
++	struct v4l2_subdev_state *state;
++	int ret;
++
++	isp->pads[RKISP3_PAD_SINK].flags = MEDIA_PAD_FL_SINK | MEDIA_PAD_FL_MUST_CONNECT;
++	isp->pads[RKISP3_PAD_SOURCE].flags = MEDIA_PAD_FL_SOURCE | MEDIA_PAD_FL_MUST_CONNECT;
++
++	v4l2_subdev_init(&isp->sd, &rkisp3_isp_ops);
++	isp->sd.entity.function = MEDIA_ENT_F_PROC_VIDEO_ISP;
++	isp->sd.entity.ops = &rkisp3_isp_entity_ops;
++	isp->sd.owner = THIS_MODULE;
++	isp->sd.flags |= V4L2_SUBDEV_FL_HAS_DEVNODE;
++	strscpy(isp->sd.name, RKISP3_SUBDEV_NAME, sizeof(isp->sd.name));
++	v4l2_set_subdevdata(&isp->sd, isp);
++
++	ret = media_entity_pads_init(&isp->sd.entity, RKISP3_PAD_NUM, isp->pads);
++	if (ret)
++		return ret;
++
++	ret = v4l2_subdev_init_finalize(&isp->sd);
++	if (ret)
++		goto err_cleanup_media_entity;
++
++	/* Until a sensor is bound the input is a quarter size bayer frame. */
++	isp->sink_fmt.code = MEDIA_BUS_FMT_SBGGR10_1X10;
++	isp->sink_fmt.width = 1632;
++	isp->sink_fmt.height = 1224;
++	isp->sink_fmt.field = V4L2_FIELD_NONE;
++	isp->sink_fmt.colorspace = V4L2_COLORSPACE_RAW;
++	state = v4l2_subdev_get_unlocked_active_state(&isp->sd);
++	v4l2_subdev_lock_state(state);
++	rkisp3_isp_store_fmt(isp, state, &isp->sink_fmt);
++	v4l2_subdev_unlock_state(state);
++
++	ret = rkisp3_params_init(isp);
++	if (ret) {
++		dev_err_probe(isp->dev, ret, "failed to create the parameter controls\n");
++		goto err_cleanup_state;
++	}
++
++	ret = v4l2_device_register_subdev(&isp->v4l2_dev, &isp->sd);
++	if (ret)
++		goto err_free_params;
++
++	return 0;
++
++err_free_params:
++	rkisp3_params_cleanup(isp);
++err_cleanup_state:
++	v4l2_subdev_cleanup(&isp->sd);
++err_cleanup_media_entity:
++	media_entity_cleanup(&isp->sd.entity);
++	return ret;
++}
++
++void rkisp3_isp_unregister(struct rkisp3 *isp)
++{
++	v4l2_device_unregister_subdev(&isp->sd);
++	rkisp3_params_cleanup(isp);
++	v4l2_subdev_cleanup(&isp->sd);
++	media_entity_cleanup(&isp->sd.entity);
++}
+--- /dev/null
++++ b/drivers/media/platform/rockchip/rkisp3/rkisp3-params.c
+@@ -0,0 +1,310 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Rockchip RK3588 ISP: the image parameters
++ *
++ * The parameters are V4L2 controls of the ISP subdevice, which its video
++ * nodes pass on: the black level, the white balance gains, the color
++ * correction matrix and the gamma curve of the output.
++ *
++ * The registers do not keep their values while the power domain of the ISP
++ * is off, so the whole set is written each time the ISP starts.  While the
++ * ISP runs a control writes the set at once; the core takes a configuration
++ * at a frame boundary, so a value lands on the next frame.
++ */
++
++#include <linux/mutex.h>
++#include <linux/string.h>
++
++#include <media/v4l2-ctrls.h>
++
++#include "rkisp3.h"
++#include "rkisp3-regs.h"
++
++/* Two 16-bit values of one register: |low| in the lower half. */
++static u32 rkisp3_pair(u32 low, u32 high)
++{
++	return ((high & 0xffff) << 16) | (low & 0xffff);
++}
++
++/*
++ * The black level: the cells of the bayer pattern in reading order (top
++ * left, top right, bottom left, bottom right) and the channel each one
++ * holds, as an index into the parameters.
++ */
++static const unsigned int rkisp3_bls_cells[4][RKISP3_NCHANNELS] = {
++	/* RGGB */ { 0, 1, 2, 3 },
++	/* GRBG */ { 1, 0, 3, 2 },
++	/* GBRG */ { 2, 3, 0, 1 },
++	/* BGGR */ { 3, 2, 1, 0 },
++};
++
++static void rkisp3_write_black_level(struct rkisp3 *isp)
++{
++	const unsigned int *cells;
++	bool enable = false;
++	unsigned int i;
++	int pattern;
++
++	pattern = rkisp3_bayer_pattern(isp->sink_fmt.code);
++	if (pattern < 0)
++		pattern = 3;
++	cells = rkisp3_bls_cells[pattern];
++
++	for (i = 0; i < RKISP3_NCHANNELS; i++) {
++		s32 level = isp->params.black_level[cells[i]];
++
++		rkisp3_write(isp, RKISP3_BLS_FIXED(i), level);
++		enable |= level != 0;
++	}
++
++	rkisp3_write(isp, RKISP3_BLS_CTRL, enable ? RKISP3_BLS_CTRL_ENABLE : 0);
++}
++
++static void rkisp3_write_wb_gain(struct rkisp3 *isp)
++{
++	const u16 *gain = isp->params.wb_gain;
++	unsigned int set;
++
++	for (set = 0; set < RKISP3_AWB_GAIN_SETS; set++) {
++		rkisp3_write(isp, RKISP3_AWB_GAIN_G(set), rkisp3_pair(gain[2], gain[1]));
++		rkisp3_write(isp, RKISP3_AWB_GAIN_RB(set), rkisp3_pair(gain[3], gain[0]));
++	}
++	rkisp3_update(isp, RKISP3_ISP_CTRL, RKISP3_ISP_CTRL_AWB_EN, RKISP3_ISP_CTRL_AWB_EN);
++}
++
++/* The weights that give the luma the strength of the matrix depends on
++ * (7.0 fixed point) and the bit of the bound the results are held to: the
++ * calibration the back camera of the board ships with. */
++#define RKISP3_CCM_LUMA_WEIGHT_R	38
++#define RKISP3_CCM_LUMA_WEIGHT_G	75
++#define RKISP3_CCM_LUMA_WEIGHT_B	15
++#define RKISP3_CCM_BOUND_BIT_POS	8
++
++static void rkisp3_write_ccm(struct rkisp3 *isp)
++{
++	const s32 *matrix = isp->params.ccm;
++	const s32 *offsets = isp->params.ccm_offsets;
++	const u16 *alpha = isp->params.ccm_luma_alpha;
++	unsigned int i;
++
++	/* A diagonal coefficient goes in without its one, which the
++	 * hardware adds. */
++	rkisp3_write(isp, RKISP3_CCM_COEFF0(0), rkisp3_pair(matrix[0] - 128, matrix[1]));
++	rkisp3_write(isp, RKISP3_CCM_COEFF1(0), rkisp3_pair(matrix[2], offsets[0]));
++	rkisp3_write(isp, RKISP3_CCM_COEFF0(1), rkisp3_pair(matrix[3], matrix[4] - 128));
++	rkisp3_write(isp, RKISP3_CCM_COEFF1(1), rkisp3_pair(matrix[5], offsets[1]));
++	rkisp3_write(isp, RKISP3_CCM_COEFF0(2), rkisp3_pair(matrix[6], matrix[7]));
++	rkisp3_write(isp, RKISP3_CCM_COEFF1(2), rkisp3_pair(matrix[8] - 128, offsets[2]));
++
++	rkisp3_write(isp, RKISP3_CCM_COEFF0_Y,
++		     rkisp3_pair(RKISP3_CCM_LUMA_WEIGHT_R, RKISP3_CCM_LUMA_WEIGHT_G));
++	rkisp3_write(isp, RKISP3_CCM_COEFF1_Y, rkisp3_pair(RKISP3_CCM_LUMA_WEIGHT_B, 0));
++	for (i = 0; i < RKISP3_NCCM_LUMA_ALPHA / 2; i++)
++		rkisp3_write(isp, RKISP3_CCM_LUMA_ALPHA(i),
++			     rkisp3_pair(alpha[2 * i], alpha[2 * i + 1]));
++	rkisp3_write(isp, RKISP3_CCM_LUMA_ALPHA(i), rkisp3_pair(alpha[2 * i], 0));
++	rkisp3_write(isp, RKISP3_CCM_BOUND_BIT, RKISP3_CCM_BOUND_BIT_POS);
++
++	rkisp3_write(isp, RKISP3_CCM_CTRL, RKISP3_CCM_CTRL_ENABLE);
++}
++
++static void rkisp3_write_gamma_out(struct rkisp3 *isp)
++{
++	const u16 *gamma = isp->params.gamma_out;
++	u32 ctrl = RKISP3_GAMMA_OUT_CTRL_49_POINTS;
++	unsigned int i;
++
++	for (i = 0; i < RKISP3_NGAMMA_OUT / 2; i++)
++		rkisp3_write(isp, RKISP3_GAMMA_OUT_Y(i),
++			     rkisp3_pair(gamma[2 * i], gamma[2 * i + 1]));
++	rkisp3_write(isp, RKISP3_GAMMA_OUT_Y(i), rkisp3_pair(gamma[2 * i], 0));
++	rkisp3_write(isp, RKISP3_GAMMA_OUT_OFFSET, 0);
++
++	if (isp->params.gamma_out_enable)
++		ctrl |= RKISP3_GAMMA_OUT_CTRL_ENABLE;
++	rkisp3_write(isp, RKISP3_GAMMA_OUT_CTRL, ctrl);
++}
++
++/* Writes every parameter register; the ISP is powered. */
++void rkisp3_params_apply(struct rkisp3 *isp)
++{
++	rkisp3_write_black_level(isp);
++	rkisp3_write_wb_gain(isp);
++	rkisp3_write_ccm(isp);
++	rkisp3_write_gamma_out(isp);
++}
++
++static int rkisp3_s_ctrl(struct v4l2_ctrl *ctrl)
++{
++	struct rkisp3 *isp = container_of(ctrl->handler, struct rkisp3, ctrl_handler);
++	struct rkisp3_params *params = &isp->params;
++
++	switch (ctrl->id) {
++	case V4L2_CID_RKISP3_BLACK_LEVEL:
++		memcpy(params->black_level, ctrl->p_new.p_s32, sizeof(params->black_level));
++		break;
++	case V4L2_CID_RKISP3_WB_GAIN:
++		memcpy(params->wb_gain, ctrl->p_new.p_u16, sizeof(params->wb_gain));
++		break;
++	case V4L2_CID_RKISP3_CCM:
++		memcpy(params->ccm, ctrl->p_new.p_s32, sizeof(params->ccm));
++		break;
++	case V4L2_CID_RKISP3_CCM_OFFSETS:
++		memcpy(params->ccm_offsets, ctrl->p_new.p_s32, sizeof(params->ccm_offsets));
++		break;
++	case V4L2_CID_RKISP3_CCM_LUMA_ALPHA:
++		memcpy(params->ccm_luma_alpha, ctrl->p_new.p_u16,
++		       sizeof(params->ccm_luma_alpha));
++		break;
++	case V4L2_CID_RKISP3_GAMMA_OUT:
++		memcpy(params->gamma_out, ctrl->p_new.p_u16, sizeof(params->gamma_out));
++		break;
++	case V4L2_CID_RKISP3_GAMMA_OUT_ENABLE:
++		params->gamma_out_enable = ctrl->val;
++		break;
++	default:
++		return -EINVAL;
++	}
++
++	/*
++	 * The registers are reachable only under the stream lock: it keeps
++	 * the power domain on and what a start writes in one piece.
++	 */
++	mutex_lock(&isp->stream_lock);
++	if (isp->users > 0)
++		rkisp3_params_apply(isp);
++	mutex_unlock(&isp->stream_lock);
++
++	return 0;
++}
++
++static const struct v4l2_ctrl_ops rkisp3_params_ctrl_ops = {
++	.s_ctrl = rkisp3_s_ctrl,
++};
++
++int rkisp3_params_init(struct rkisp3 *isp)
++{
++	/* What the ISP starts with: unity everywhere but the gamma, which is
++	 * the curve the back camera of the board ships with. */
++	static const struct rkisp3_params defaults = {
++		.wb_gain = { 256, 256, 256, 256 },
++		.ccm = { 256, 0, 0, 0, 256, 0, 0, 0, 256 },
++		.ccm_luma_alpha = { [0 ... RKISP3_NCCM_LUMA_ALPHA - 1] = 1024 },
++		.gamma_out = {
++			0, 6, 11, 17, 22, 28, 33, 39, 44, 55, 66, 77, 88, 109,
++			130, 150, 170, 210, 248, 286, 323, 393, 460, 525, 586,
++			702, 809, 909, 1002, 1172, 1323, 1461, 1587, 1810, 2003,
++			2173, 2325, 2589, 2812, 3010, 3191, 3355, 3499, 3624,
++			3736, 3836, 3927, 4012, 4095,
++		},
++		.gamma_out_enable = true,
++	};
++	/*
++	 * The framework fills an array with one value (def); the matrix and
++	 * the gamma curve get their own below.
++	 */
++	struct v4l2_ctrl_config configs[] = {
++		{
++			.ops = &rkisp3_params_ctrl_ops,
++			.id = V4L2_CID_RKISP3_BLACK_LEVEL,
++			.name = "Black Level",
++			.type = V4L2_CTRL_TYPE_INTEGER,
++			.min = 0,
++			.max = 4095,
++			.step = 1,
++			.dims = { RKISP3_NCHANNELS },
++		}, {
++			.ops = &rkisp3_params_ctrl_ops,
++			.id = V4L2_CID_RKISP3_WB_GAIN,
++			.name = "White Balance Gains",
++			.type = V4L2_CTRL_TYPE_U16,
++			.min = 1,
++			.max = 1023,
++			.step = 1,
++			.def = 256,
++			.dims = { RKISP3_NCHANNELS },
++		}, {
++			.ops = &rkisp3_params_ctrl_ops,
++			.id = V4L2_CID_RKISP3_CCM,
++			.name = "Color Correction Matrix",
++			.type = V4L2_CTRL_TYPE_INTEGER,
++			.min = -512,
++			.max = 511,
++			.step = 1,
++			.dims = { 3, 3 },
++		}, {
++			.ops = &rkisp3_params_ctrl_ops,
++			.id = V4L2_CID_RKISP3_CCM_OFFSETS,
++			.name = "Color Correction Matrix Offsets",
++			.type = V4L2_CTRL_TYPE_INTEGER,
++			.min = -2048,
++			.max = 2047,
++			.step = 1,
++			.dims = { RKISP3_NCCM_OFFSETS },
++		}, {
++			.ops = &rkisp3_params_ctrl_ops,
++			.id = V4L2_CID_RKISP3_CCM_LUMA_ALPHA,
++			.name = "Color Correction Luma Alpha",
++			.type = V4L2_CTRL_TYPE_U16,
++			.min = 0,
++			.max = 1024,
++			.step = 1,
++			.def = 1024,
++			.dims = { RKISP3_NCCM_LUMA_ALPHA },
++		}, {
++			.ops = &rkisp3_params_ctrl_ops,
++			.id = V4L2_CID_RKISP3_GAMMA_OUT,
++			.name = "Gamma Out",
++			.type = V4L2_CTRL_TYPE_U16,
++			.min = 0,
++			.max = 4095,
++			.step = 1,
++			.dims = { RKISP3_NGAMMA_OUT },
++		}, {
++			.ops = &rkisp3_params_ctrl_ops,
++			.id = V4L2_CID_RKISP3_GAMMA_OUT_ENABLE,
++			.name = "Gamma Out Enable",
++			.type = V4L2_CTRL_TYPE_BOOLEAN,
++			.min = 0,
++			.max = 1,
++			.step = 1,
++			.def = 1,
++		},
++	};
++	struct v4l2_ctrl *ctrl;
++	unsigned int i;
++	int ret;
++
++	isp->params = defaults;
++	isp->sd.ctrl_handler = &isp->ctrl_handler;
++
++	v4l2_ctrl_handler_init(&isp->ctrl_handler, ARRAY_SIZE(configs));
++
++	for (i = 0; i < ARRAY_SIZE(configs); i++)
++		v4l2_ctrl_new_custom(&isp->ctrl_handler, &configs[i], NULL);
++
++	if (isp->ctrl_handler.error) {
++		ret = isp->ctrl_handler.error;
++		goto err_free_handler;
++	}
++
++	ctrl = v4l2_ctrl_find(&isp->ctrl_handler, V4L2_CID_RKISP3_CCM);
++	ret = v4l2_ctrl_s_ctrl_compound(ctrl, V4L2_CTRL_TYPE_INTEGER, defaults.ccm);
++	if (ret)
++		goto err_free_handler;
++	ctrl = v4l2_ctrl_find(&isp->ctrl_handler, V4L2_CID_RKISP3_GAMMA_OUT);
++	ret = v4l2_ctrl_s_ctrl_compound(ctrl, V4L2_CTRL_TYPE_U16, defaults.gamma_out);
++	if (ret)
++		goto err_free_handler;
++
++	return 0;
++
++err_free_handler:
++	v4l2_ctrl_handler_free(&isp->ctrl_handler);
++	return ret;
++}
++
++void rkisp3_params_cleanup(struct rkisp3 *isp)
++{
++	v4l2_ctrl_handler_free(&isp->ctrl_handler);
++}
+--- /dev/null
++++ b/drivers/media/platform/rockchip/rkisp3/rkisp3-regs.h
+@@ -0,0 +1,235 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * Registers of the ISP of the Rockchip RK3588 (ISP generation v30), as far
++ * as this driver programs them.  The offsets are from the base of one of the
++ * two ISPs (0xfdcb0000 and 0xfdcc0000).
++ */
++
++#ifndef _RKISP3_REGS_H
++#define _RKISP3_REGS_H
++
++/* Top level: which parts run, where the pixels come from and where they go. */
++#define RKISP3_VI_ISP_CLK_CTRL			0x000c
++#define RKISP3_VI_ISP_CLK_CTRL_3A		BIT(3)
++#define RKISP3_VI_ISP_CLK_CTRL_RAW		BIT(0)
++
++/* Clock gating of the sub-blocks; ungated when the bit is set. */
++#define RKISP3_ICCL				0x0010
++#define RKISP3_ICCL_ISP				BIT(0)
++#define RKISP3_ICCL_CP				BIT(1)
++#define RKISP3_ICCL_MRSZ			BIT(3)
++#define RKISP3_ICCL_SRSZ			BIT(4)
++#define RKISP3_ICCL_JPEG			BIT(5)
++#define RKISP3_ICCL_MI				BIT(6)
++#define RKISP3_ICCL_IE				BIT(8)
++#define RKISP3_ICCL_SIMP			BIT(9)
++#define RKISP3_ICCL_SMIA			BIT(10)
++#define RKISP3_ICCL_MIPI			BIT(11)
++#define RKISP3_ICCL_DCROP			BIT(12)
++#define RKISP3_ICCL_MPFBC			BIT(14)
++
++/* Soft reset of the sub-blocks, one bit each, all at once here. */
++#define RKISP3_IRCL				0x0014
++
++/* The input of the ISP and the path to the main resizer. */
++#define RKISP3_VI_DPCL				0x0018
++#define RKISP3_VI_DPCL_MP_MUX_MRSZ_MI		BIT(0)
++#define RKISP3_VI_DPCL_CHAN_MODE_MP		BIT(2)
++#define RKISP3_VI_DPCL_IF_SEL_MIPI		(2 << 8)
++
++#define RKISP3_SW_CFG				0x001c
++#define RKISP3_SW_CFG_ACK_FRM_PRO_DIS		BIT(3)
++
++/* The CSI-2 receiver front end; the capture front end (VICAP) hands the
++ * frames over through it, in the "normal" (single frame) mode. */
++#define RKISP3_CSI2RX_CTRL0			0x1c00
++#define RKISP3_CSI2RX_CSI2_RESETN		0x1c10
++#define RKISP3_CSI2RX_MASK_STAT		0x1c3c
++#define RKISP3_CSI2RX_MASK_STAT_RAW_RD_SIZE_ERR	GENMASK(19, 17)
++#define RKISP3_CSI2RX_MASK_STAT_MIPI_DROP_FRM	BIT(31)
++#define RKISP3_CSI2RX_FPN_CTRL			0x1cd0
++
++#define RKISP3_HDRMGE_CTRL			0x3800
++
++/* ---- the ISP core ---- */
++#define RKISP3_ISP_CTRL				0x0400
++#define RKISP3_ISP_CTRL_ENABLE			BIT(0)
++#define RKISP3_ISP_CTRL_MODE_BAYER_YUV		(3 << 1)
++#define RKISP3_ISP_CTRL_INFORM_ENABLE		BIT(4)
++#define RKISP3_ISP_CTRL_GAMMA_IN_EN		BIT(6)
++#define RKISP3_ISP_CTRL_AWB_EN			BIT(7)
++#define RKISP3_ISP_CTRL_CFG_UPD_PERMANENT	BIT(8)
++#define RKISP3_ISP_CTRL_CFG_UPD			BIT(9)
++#define RKISP3_ISP_CTRL_CSM_Y_FULL		BIT(13)
++#define RKISP3_ISP_CTRL_CSM_C_FULL		BIT(14)
++
++/* The bayer order of the input, and (in the bits above) the first-frame
++ * flags of the modules that keep a frame history. */
++#define RKISP3_ISP_ACQ_PROP			0x0404
++#define RKISP3_ACQ_PROP_BAYER_PAT(pat)		((pat) << 3)
++
++#define RKISP3_ISP_ACQ_H_OFFS			0x0408
++#define RKISP3_ISP_ACQ_V_OFFS			0x040c
++#define RKISP3_ISP_ACQ_H_SIZE			0x0410
++#define RKISP3_ISP_ACQ_V_SIZE			0x0414
++#define RKISP3_ISP_ACQ_NR_FRAMES		0x0418
++
++/* The colour matrix from RGB to YCbCr: nine 9-bit coefficients in twos
++ * complement; the first word also has the Y and C offsets. */
++#define RKISP3_ISP_CC_COEFF(n)			(0x0570 + (n) * 4)
++#define RKISP3_ISP_CC_COEFF0_C_OFFSET		(0xff << 16)
++#define RKISP3_ISP_CC_COEFF0_Y_OFFSET		(0x3f << 24)
++
++#define RKISP3_ISP_OUT_H_OFFS			0x0594
++#define RKISP3_ISP_OUT_V_OFFS			0x0598
++#define RKISP3_ISP_OUT_H_SIZE			0x059c
++#define RKISP3_ISP_OUT_V_SIZE			0x05a0
++
++#define RKISP3_ISP_IMSC				0x05bc
++#define RKISP3_ISP_RIS				0x05c0
++#define RKISP3_ISP_MIS				0x05c4
++#define RKISP3_ISP_ICR				0x05c8
++#define RKISP3_ISP_OFF				BIT(0)	/* RIS */
++#define RKISP3_ISP_FRAME			BIT(1)	/* the frame left the ISP */
++#define RKISP3_ISP_DATA_LOSS			BIT(2)
++#define RKISP3_ISP_PIC_SIZE_ERROR		BIT(3)
++#define RKISP3_ISP_V_START			BIT(6)
++#define RKISP3_ISP_LSC_LUT_ERR			BIT(16)
++#define RKISP3_ISP_ERR				0x063c
++#define RKISP3_ISP_ERR_CLR			0x0640
++#define RKISP3_ISP_DEBUG2			0x064c
++
++/* Image stabilisation window: no stabilisation, the window is the frame. */
++#define RKISP3_IS_H_OFFS			0x2308
++#define RKISP3_IS_V_OFFS			0x230c
++#define RKISP3_IS_H_SIZE			0x2310
++#define RKISP3_IS_V_SIZE			0x2314
++
++#define RKISP3_DEBAYER_CTRL			0x2500
++#define RKISP3_DEBAYER_EN			BIT(0)
++#define RKISP3_DEBAYER_FILTER_G_EN		BIT(4)
++#define RKISP3_DEBAYER_FILTER_C_EN		BIT(8)
++
++/*
++ * ---- black level: the four cells of the bayer pattern in reading order,
++ * each with the value taken off its channel ----
++ */
++#define RKISP3_BLS_CTRL				0x3000
++#define RKISP3_BLS_CTRL_ENABLE			BIT(0)
++#define RKISP3_BLS_FIXED(cell)			(0x3028 + (cell) * 4)
++
++/* ---- white balance gains: 16-bit gains in 8.8, two a register (Gb in
++ * the lower half and Gr in the upper; blue below red).  An ISP can serve
++ * three virtual devices, each with its own set; this driver runs one and
++ * writes all three alike. ---- */
++#define RKISP3_AWB_GAIN_SETS			3
++#define RKISP3_AWB_GAIN_G(set)			(0x0538 + (set) * 8)
++#define RKISP3_AWB_GAIN_RB(set)			(0x053c + (set) * 8)
++
++/* ---- the colour correction matrix: 16-bit coefficients in 7.0, two a
++ * register (the lower half first), a diagonal one without its one ---- */
++#define RKISP3_CCM_CTRL				0x0700
++#define RKISP3_CCM_CTRL_ENABLE			BIT(0)
++#define RKISP3_CCM_COEFF0(c)			(0x0704 + (c) * 8)	/* c: 0 R, 1 G, 2 B */
++#define RKISP3_CCM_COEFF1(c)			(0x0708 + (c) * 8)
++/* The weights that give the luma the matrix strength depends on. */
++#define RKISP3_CCM_COEFF0_Y			0x071c
++#define RKISP3_CCM_COEFF1_Y			0x0720
++#define RKISP3_CCM_LUMA_ALPHA(n)		(0x0724 + (n) * 4)	/* two of the 17 points a word */
++#define RKISP3_CCM_BOUND_BIT			0x0748
++
++/* ---- the gamma curve of the output: 16-bit levels, two of the 49 points
++ * a register ---- */
++#define RKISP3_GAMMA_OUT_CTRL			0x0900
++#define RKISP3_GAMMA_OUT_CTRL_ENABLE		BIT(0)
++#define RKISP3_GAMMA_OUT_CTRL_49_POINTS		BIT(2)
++#define RKISP3_GAMMA_OUT_OFFSET			0x0904
++#define RKISP3_GAMMA_OUT_Y(n)			(0x0910 + (n) * 4)
++
++/* ---- the window the resizers take from the ISP output ---- */
++#define RKISP3_DUAL_CROP_CTRL			0x0880
++#define RKISP3_DUAL_CROP_MP_MODE_YUV		(1 << 0)
++#define RKISP3_DUAL_CROP_CFG_UPD		BIT(5)
++#define RKISP3_DUAL_CROP_M_H_OFFS		0x0884
++#define RKISP3_DUAL_CROP_M_V_OFFS		0x0888
++#define RKISP3_DUAL_CROP_M_H_SIZE		0x088c
++#define RKISP3_DUAL_CROP_M_V_SIZE		0x0890
++
++/* ---- the main resizer ---- */
++#define RKISP3_MRSZ_CTRL			0x0c00
++#define RKISP3_MRSZ_SCALE_HY_EN			BIT(0)
++#define RKISP3_MRSZ_SCALE_HC_EN			BIT(1)
++#define RKISP3_MRSZ_SCALE_VY_EN			BIT(2)
++#define RKISP3_MRSZ_SCALE_VC_EN			BIT(3)
++#define RKISP3_MRSZ_SCALE_HY_UP			BIT(4)
++#define RKISP3_MRSZ_SCALE_HC_UP			BIT(5)
++#define RKISP3_MRSZ_SCALE_VY_UP			BIT(6)
++#define RKISP3_MRSZ_SCALE_VC_UP			BIT(7)
++#define RKISP3_MRSZ_CFG_UPD			BIT(8)
++#define RKISP3_MRSZ_SCALE_HY			0x0c04
++#define RKISP3_MRSZ_SCALE_HCB			0x0c08
++#define RKISP3_MRSZ_SCALE_HCR			0x0c0c
++#define RKISP3_MRSZ_SCALE_VY			0x0c10
++#define RKISP3_MRSZ_SCALE_VC			0x0c14
++#define RKISP3_MRSZ_PHASE_HY			0x0c18
++#define RKISP3_MRSZ_PHASE_HC			0x0c1c
++#define RKISP3_MRSZ_PHASE_VY			0x0c20
++#define RKISP3_MRSZ_PHASE_VC			0x0c24
++#define RKISP3_MRSZ_SCALE_LUT_ADDR		0x0c28
++#define RKISP3_MRSZ_SCALE_LUT			0x0c2c
++#define RKISP3_MRSZ_SCALE_LUT_LEN		64
++
++/* ---- the write memory interface, mainpath part ---- */
++#define RKISP3_MI_CTRL				0x1400
++#define RKISP3_MI_CTRL_MP_ENABLE		BIT(0)
++#define RKISP3_MI_CTRL_MP_AUTOUPDATE		BIT(13)
++#define RKISP3_MI_CTRL_BURST_LUM_4		(0 << 16)
++#define RKISP3_MI_CTRL_BURST_LUM_8		(1 << 16)
++#define RKISP3_MI_CTRL_BURST_LUM_16		(2 << 16)
++#define RKISP3_MI_CTRL_BURST_CHROM_4		(0 << 18)
++#define RKISP3_MI_CTRL_BURST_CHROM_8		(1 << 18)
++#define RKISP3_MI_CTRL_BURST_CHROM_16		(2 << 18)
++#define RKISP3_MI_CTRL_INIT_BASE_EN		BIT(20)
++#define RKISP3_MI_CTRL_INIT_OFFSET_EN		BIT(21)
++#define RKISP3_MI_CTRL_MP_WRITE_YUV_SPLA	BIT(22)
++
++#define RKISP3_MI_INIT				0x1404
++#define RKISP3_MI_INIT_SOFT_UPD			BIT(4)
++
++#define RKISP3_MI_MP_Y_BASE_AD_INIT		0x1408
++#define RKISP3_MI_MP_Y_SIZE_INIT		0x140c
++#define RKISP3_MI_MP_Y_OFFS_CNT_INIT		0x1410
++#define RKISP3_MI_MP_CB_BASE_AD_INIT		0x141c
++#define RKISP3_MI_MP_CB_SIZE_INIT		0x1420
++#define RKISP3_MI_MP_CB_OFFS_CNT_INIT		0x1424
++#define RKISP3_MI_MP_CR_BASE_AD_INIT		0x142c
++#define RKISP3_MI_MP_CR_SIZE_INIT		0x1430
++#define RKISP3_MI_MP_CR_OFFS_CNT_INIT		0x1434
++
++/* What the interface has latched (the shadow registers). */
++#define RKISP3_MI_CTRL_SHD			0x1474
++/* What the write interface latched for the frame it is on. */
++#define RKISP3_MI_MP_Y_BASE_SHD		0x1478
++#define RKISP3_MI_MP_Y_SIZE_SHD		0x147c
++#define RKISP3_MI_MP_CB_BASE_SHD		0x1488
++#define RKISP3_MI_MP_CB_SIZE_SHD		0x1490
++#define RKISP3_MI_MP_CR_BASE_SHD		0x1494
++#define RKISP3_MI_CTRL_SHD_MP_OUT_ENABLED	BIT(16)
++
++#define RKISP3_MI_IMSC				0x14f8
++#define RKISP3_MI_MIS				0x1500
++#define RKISP3_MI_ICR				0x1504
++#define RKISP3_MI_MP_FRAME			BIT(0)
++
++#define RKISP3_MI_MP_Y_LLENGTH			0x15e8
++#define RKISP3_MI_MP_Y_PIC_WIDTH		0x15ec
++#define RKISP3_MI_MP_Y_PIC_HEIGHT		0x15f0
++
++#define RKISP3_MI_WR_XTD_FORMAT_CTRL		0x1548
++#define RKISP3_MI_WR_XTD_FORMAT_CTRL_MP_UV_SWAP	BIT(0)
++
++#define RKISP3_MPFBC_CTRL			0x18c0
++#define RKISP3_MPFBC_CTRL_SEPARATE_YUV_CFG	BIT(8)
++#define RKISP3_MPFBC_CTRL_MP_YUV_422		BIT(9)
++
++#endif /* _RKISP3_REGS_H */
+--- /dev/null
++++ b/drivers/media/platform/rockchip/rkisp3/rkisp3.h
+@@ -0,0 +1,243 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * Rockchip RK3588 ISP driver
++ *
++ * Copyright (C) 2026 The LineageOS Project
++ */
++
++#ifndef _RKISP3_H
++#define _RKISP3_H
++
++#include <linux/clk.h>
++#include <linux/device.h>
++#include <linux/io.h>
++#include <linux/list.h>
++#include <linux/mutex.h>
++#include <linux/reset.h>
++#include <linux/spinlock.h>
++#include <linux/rkisp3-config.h>
++#include <media/v4l2-device.h>
++
++#include <media/media-device.h>
++#include <media/media-entity.h>
++#include <media/v4l2-async.h>
++#include <media/v4l2-ctrls.h>
++#include <media/v4l2-dev.h>
++#include <media/v4l2-subdev.h>
++#include <media/videobuf2-v4l2.h>
++
++#include "../cam/rk_cam.h"
++
++/* A module build of the camera drivers under other names (rk_vicap.c,
++ * RK_VICAP_DRV_NAME) defines this. */
++#ifndef RKISP3_DRIVER_NAME
++#define RKISP3_DRIVER_NAME	"rkisp3"
++#endif
++/* Bring-up switches (rkisp3-dev.c): the trace of the first frames of a
++ * stream, and room past the last plane of every buffer, to see where the
++ * write interface really writes (in MiB). */
++extern bool rkisp3_trace;
++extern unsigned int rkisp3_slack_mb;
++
++#define RKISP3_SUBDEV_NAME	"rkisp3-isp-subdev"
++
++/* The pads of the ISP subdevice. */
++enum rkisp3_pad {
++	RKISP3_PAD_SINK,		/* the raw frames of the capture front end */
++	RKISP3_PAD_SOURCE,		/* the processed image, to the video nodes */
++	RKISP3_PAD_NUM
++};
++
++/* The output formats of the video nodes: planar YUV 4:2:0, semi-planar
++ * (Cb and Cr interleaved in one plane) with the choice of their order.  A
++ * format with two memory planes carries luma and chroma separately. */
++struct rkisp3_fmt {
++	u32 fourcc;
++	u8 planes;			/* memory planes */
++	bool uv_swap;			/* Cr before Cb */
++};
++
++struct rkisp3_buffer {
++	struct vb2_v4l2_buffer vb;
++	struct list_head queue;
++};
++
++/* One output of the ISP: a V4L2 video capture node behind a resizer. */
++struct rkisp3_stream {
++	const char *name;
++	struct rkisp3 *isp;
++	struct video_device vdev;
++	struct media_pad pad;
++	struct vb2_queue queue;
++	/* serialises the ioctls that change the format or the streaming state */
++	struct mutex lock;
++	struct v4l2_ctrl_handler ctrl_handler;
++	bool controls_added;		/* the sensor's controls are in the handler */
++	spinlock_t qlock;		/* protects bufs, curr, next and done */
++	struct list_head bufs;		/* the buffers waiting for the ISP */
++	/* The frame the write interface ended: handed back at the next frame
++	 * start, when its last lines are in memory. */
++	struct rkisp3_buffer *done;
++	unsigned int frames;
++
++	/* Bring-up: the first frames of the last stream, printed again when
++	 * it stops (a page-fault storm flushes the kernel log).
++	 * written[2]: where the frame went; latched[2]: what the write
++	 * interface held for the frame after it; next, init: the next buffer
++	 * in the driver and in the INIT register. */
++	/* The first frame starts and write-interface frame ends, in order:
++	 * kind (1: frame start, 2: frame end), microseconds since the stream
++	 * started, the ISP's frame starts so far. */
++	struct {
++		u32 kind, us, starts;
++	} events[24];
++	unsigned int num_events;
++	u64 start_time;
++	struct {
++		unsigned int frame;
++		dma_addr_t written[2], latched[2], next, init;
++		/* What the interface latched for the frame after it, and the ISP's
++		 * error register and line count at the frame end. */
++		u32 y_size, cb_size, ctrl_shd, isp_err, isp_lines, isp_frames;
++	} trace[4];
++	/*
++	 * The write interface takes the address of the next buffer from the
++	 * INIT registers at the end of a frame and writes it during the next
++	 * one: |curr| is the buffer being written, |next| the one whose
++	 * address is in the INIT registers.
++	 */
++	struct rkisp3_buffer *curr;
++	struct rkisp3_buffer *next;
++	/* Where frames go when no buffer is queued. */
++	void *dummy_vaddr;
++	dma_addr_t dummy_dma;
++	size_t dummy_size;
++
++	const struct rkisp3_fmt *fmt;
++	struct v4l2_pix_format_mplane pixm;
++	struct v4l2_rect crop;		/* the window the resizer takes */
++	bool streaming;
++	u32 sequence;
++};
++
++struct rkisp3_asc {
++	struct v4l2_async_connection asc;
++};
++
++/* The image parameters, as the controls last set them. */
++struct rkisp3_params {
++	s32 black_level[RKISP3_NCHANNELS];
++	u16 wb_gain[RKISP3_NCHANNELS];
++	s32 ccm[RKISP3_NCCM_COEFFS];
++	s32 ccm_offsets[RKISP3_NCCM_OFFSETS];
++	u16 ccm_luma_alpha[RKISP3_NCCM_LUMA_ALPHA];
++	u16 gamma_out[RKISP3_NGAMMA_OUT];
++	bool gamma_out_enable;
++};
++
++struct rkisp3 {
++	struct device *dev;
++	void __iomem *base;
++	unsigned int index;		/* 0 or 1: which ISP of the SoC */
++
++	struct clk_bulk_data *clks;
++	int num_clks;
++	struct clk *core_clk;		/* clk_isp_core: set to what the input needs */
++	struct reset_control *rsts;	/* the ISP's resets, all at once or none */
++	/* The IOMMU, a supplier of this device: its runtime PM state decides
++	 * when the resets may be pulsed. */
++	struct device *iommu_dev;
++
++	struct v4l2_device v4l2_dev;
++	struct media_device mdev;
++	struct v4l2_async_notifier notifier;
++	struct media_pipeline pipe;
++	struct v4l2_subdev sd;
++	struct media_pad pads[RKISP3_PAD_NUM];
++	/* The image parameters; s_ctrl takes the stream lock after the
++	 * control handler's lock, a start never the handler's lock. */
++	struct v4l2_ctrl_handler ctrl_handler;
++	struct rkisp3_params params;
++	struct v4l2_subdev *src_sd;	/* the capture front end: the CSI-2 host */
++	unsigned int csi_index;		/* the CSI host the sensor is on */
++	struct rk_vicap *vicap;		/* VICAP, which feeds this ISP */
++
++	struct rkisp3_stream mainpath;
++
++	/* The format of the ISP's input, which is the sensor's. */
++	struct v4l2_mbus_framefmt sink_fmt;
++
++	struct mutex stream_lock;	/* serialises the starts and stops */
++	int users;			/* streams that are on */
++	unsigned int isp_frames;		/* the frame starts of the last stream (trace) */
++	bool powered;
++};
++
++static inline void rkisp3_write(struct rkisp3 *isp, u32 reg, u32 value)
++{
++	writel(value, isp->base + reg);
++}
++
++static inline u32 rkisp3_read(struct rkisp3 *isp, u32 reg)
++{
++	return readl(isp->base + reg);
++}
++
++/* Sets |bits| in the register. */
++static inline void rkisp3_set(struct rkisp3 *isp, u32 reg, u32 bits)
++{
++	rkisp3_write(isp, reg, rkisp3_read(isp, reg) | bits);
++}
++
++/* Changes the bits |mask| selects to |set|. */
++static inline void rkisp3_update(struct rkisp3 *isp, u32 reg, u32 mask, u32 set)
++{
++	u32 value = rkisp3_read(isp, reg);
++
++	rkisp3_write(isp, reg, (value & ~mask) | (set & mask));
++}
++
++static inline struct rkisp3 *sd_to_isp(struct v4l2_subdev *sd)
++{
++	return container_of(sd, struct rkisp3, sd);
++}
++
++static inline struct rkisp3_stream *to_stream(struct video_device *vdev)
++{
++	return container_of(vdev, struct rkisp3_stream, vdev);
++}
++
++static inline struct rkisp3_buffer *to_rkisp3_buffer(struct vb2_buffer *vb)
++{
++	return container_of(vb, struct rkisp3_buffer, vb.vb2_buf);
++}
++
++/* rkisp3-dev.c */
++int rkisp3_power_on(struct rkisp3 *isp);
++void rkisp3_power_off(struct rkisp3 *isp);
++int rkisp3_input_start(struct rkisp3 *isp);
++void rkisp3_input_stop(struct rkisp3 *isp);
++
++/* rkisp3-isp.c */
++int rkisp3_bayer_pattern(u32 code);
++int rkisp3_isp_set_sensor_mode(struct rkisp3 *isp, u32 width, u32 height);
++int rkisp3_isp_register(struct rkisp3 *isp);
++void rkisp3_isp_unregister(struct rkisp3 *isp);
++void rkisp3_isp_enable(struct rkisp3 *isp);
++void rkisp3_isp_disable(struct rkisp3 *isp);
++irqreturn_t rkisp3_isp_irq(int irq, void *dev);
++
++/* rkisp3-capture.c */
++int rkisp3_capture_register(struct rkisp3 *isp);
++void rkisp3_capture_unregister(struct rkisp3 *isp);
++void rkisp3_capture_irq(struct rkisp3 *isp);
++void rkisp3_capture_frame_start(struct rkisp3 *isp);
++void rkisp3_capture_frame_end(struct rkisp3 *isp);
++void rkisp3_buffer_done(struct rkisp3_stream *stream, struct rkisp3_buffer *buf);
++
++/* rkisp3-params.c */
++int rkisp3_params_init(struct rkisp3 *isp);
++void rkisp3_params_cleanup(struct rkisp3 *isp);
++void rkisp3_params_apply(struct rkisp3 *isp);
++
++#endif /* _RKISP3_H */

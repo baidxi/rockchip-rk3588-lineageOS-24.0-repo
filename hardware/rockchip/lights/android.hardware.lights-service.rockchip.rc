@@ -1,0 +1,12 @@
+service vendor.light-default /vendor/bin/hw/android.hardware.lights-service.rockchip
+    class hal
+    user system
+    group system
+    shutdown critical
+
+on early-boot
+    # pwm-backlight publishes its attributes as root:root (0644).  Both this
+    # HAL and the display composer (drm_hwcomposer, the path SurfaceFlinger
+    # actually uses for display brightness) run as system and write them.
+    chown system system /sys/class/backlight/backlight/brightness
+    chown system system /sys/class/backlight/backlight/bl_power

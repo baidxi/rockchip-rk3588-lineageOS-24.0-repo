@@ -1,0 +1,4210 @@
++++ b/drivers/media/platform/rockchip/Kconfig
+@@ -6,3 +6,4 @@
+ source "drivers/media/platform/rockchip/rga/Kconfig"
+ source "drivers/media/platform/rockchip/rkisp1/Kconfig"
+ source "drivers/media/platform/rockchip/rkvdec/Kconfig"
++source "drivers/media/platform/rockchip/rkvenc/Kconfig"
++++ b/drivers/media/platform/rockchip/Makefile
+@@ -3,3 +3,4 @@
+ obj-y += rga/
+ obj-y += rkisp1/
+ obj-y += rkvdec/
++obj-y += rkvenc/
++++ b/arch/arm64/boot/dts/rockchip/rk3588-base.dtsi
+@@ -1419,6 +1419,64 @@
+ 		#iommu-cells = <0>;
+ 	};
+ 
++	rkvenc0: video-codec@fdbd0000 {
++		compatible = "rockchip,rk3588-rkvenc";
++		reg = <0x0 0xfdbd0000 0x0 0x6000>;
++		interrupts = <GIC_SPI 101 IRQ_TYPE_LEVEL_HIGH 0>;
++		clocks = <&cru ACLK_RKVENC0>, <&cru HCLK_RKVENC0>,
++			 <&cru CLK_RKVENC0_CORE>;
++		clock-names = "axi", "ahb", "core";
++		assigned-clocks = <&cru ACLK_RKVENC0>, <&cru CLK_RKVENC0_CORE>;
++		assigned-clock-rates = <600000000>, <800000000>;
++		iommus = <&rkvenc0_mmu>;
++		power-domains = <&power RK3588_PD_VENC0>;
++		resets = <&cru SRST_A_RKVENC0>, <&cru SRST_H_RKVENC0>,
++			 <&cru SRST_RKVENC0_CORE>;
++		reset-names = "axi", "ahb", "core";
++		status = "disabled";
++	};
++
++	rkvenc0_mmu: iommu@fdbdf000 {
++		compatible = "rockchip,rk3588-iommu", "rockchip,rk3568-iommu";
++		reg = <0x0 0xfdbdf000 0x0 0x40>, <0x0 0xfdbdf040 0x0 0x40>;
++		interrupts = <GIC_SPI 99 IRQ_TYPE_LEVEL_HIGH 0>,
++			     <GIC_SPI 100 IRQ_TYPE_LEVEL_HIGH 0>;
++		clocks = <&cru ACLK_RKVENC0>, <&cru HCLK_RKVENC0>;
++		clock-names = "aclk", "iface";
++		power-domains = <&power RK3588_PD_VENC0>;
++		rockchip,disable-mmu-reset;
++		#iommu-cells = <0>;
++	};
++
++	rkvenc1: video-codec@fdbe0000 {
++		compatible = "rockchip,rk3588-rkvenc";
++		reg = <0x0 0xfdbe0000 0x0 0x6000>;
++		interrupts = <GIC_SPI 104 IRQ_TYPE_LEVEL_HIGH 0>;
++		clocks = <&cru ACLK_RKVENC1>, <&cru HCLK_RKVENC1>,
++			 <&cru CLK_RKVENC1_CORE>;
++		clock-names = "axi", "ahb", "core";
++		assigned-clocks = <&cru ACLK_RKVENC1>, <&cru CLK_RKVENC1_CORE>;
++		assigned-clock-rates = <600000000>, <800000000>;
++		iommus = <&rkvenc1_mmu>;
++		power-domains = <&power RK3588_PD_VENC1>;
++		resets = <&cru SRST_A_RKVENC1>, <&cru SRST_H_RKVENC1>,
++			 <&cru SRST_RKVENC1_CORE>;
++		reset-names = "axi", "ahb", "core";
++		status = "disabled";
++	};
++
++	rkvenc1_mmu: iommu@fdbef000 {
++		compatible = "rockchip,rk3588-iommu", "rockchip,rk3568-iommu";
++		reg = <0x0 0xfdbef000 0x0 0x40>, <0x0 0xfdbef040 0x0 0x40>;
++		interrupts = <GIC_SPI 102 IRQ_TYPE_LEVEL_HIGH 0>,
++			     <GIC_SPI 103 IRQ_TYPE_LEVEL_HIGH 0>;
++		clocks = <&cru ACLK_RKVENC1>, <&cru HCLK_RKVENC1>;
++		clock-names = "aclk", "iface";
++		power-domains = <&power RK3588_PD_VENC1>;
++		rockchip,disable-mmu-reset;
++		#iommu-cells = <0>;
++	};
++
+ 	av1d: video-codec@fdc70000 {
+ 		compatible = "rockchip,rk3588-av1-vpu";
+ 		reg = <0x0 0xfdc70000 0x0 0x800>;
++++ b/drivers/media/platform/rockchip/rkvenc/Kconfig
+@@ -0,0 +1,17 @@
++# SPDX-License-Identifier: GPL-2.0-only
++config VIDEO_ROCKCHIP_RKVENC
++	tristate "Rockchip RK3588 H.264/H.265 encoder (VEPU580)"
++	depends on ARCH_ROCKCHIP || COMPILE_TEST
++	depends on VIDEO_DEV
++	depends on HAS_DMA
++	select V4L2_MEM2MEM_DEV
++	select VIDEOBUF2_V4L2
++	select VIDEOBUF2_DMA_CONTIG
++	help
++	  Driver for the H.264/H.265 video encoder of the Rockchip RK3588
++	  SoC, which the TRM calls VEPU580, as a V4L2 memory-to-memory
++	  encoder (H.264 so far). Without it the SoC can only encode video
++	  in software.
++
++	  To compile this driver as a module, choose M here: the module
++	  will be called rockchip-rkvenc.
++++ b/drivers/media/platform/rockchip/rkvenc/Makefile
+@@ -0,0 +1,3 @@
++# SPDX-License-Identifier: GPL-2.0-only
++obj-$(CONFIG_VIDEO_ROCKCHIP_RKVENC) += rockchip-rkvenc.o
++rockchip-rkvenc-y += rkvenc_drv.o rkvenc_hw.o rkvenc_h264.o rkvenc_hevc.o rkvenc_video.o
++++ b/drivers/media/platform/rockchip/rkvenc/rkvenc.h
+@@ -0,0 +1,188 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * Rockchip RK3588 H.264/H.265 video encoder (VEPU580)
++ *
++ * Copyright (C) 2026 The LineageOS Project
++ */
++
++#ifndef __RKVENC_H__
++#define __RKVENC_H__
++
++#include <linux/bits.h>
++#include <linux/clk.h>
++#include <linux/dma-mapping.h>
++#include <linux/mutex.h>
++#include <linux/reset.h>
++#include <linux/types.h>
++#include <linux/wait.h>
++
++#include "rkvenc_regs.h"
++
++struct device;
++struct platform_device;
++struct v4l2_device;
++struct rkvenc_ctx;
++
++/* Bring-up buffers: the source, two reconstruction pictures with their
++ * down-sampled pictures (a P frame reads the previous one), the bit stream. */
++#define RKVENC_NUM_DEBUG_BUFFERS		6
++
++/* A buffer the encoder can address: it is mapped through the IOMMU of the
++ * core, so dma is the address the hardware uses. */
++struct rkvenc_buffer {
++	void *vaddr;
++	dma_addr_t dma;
++	size_t size;
++};
++
++struct rkvenc_debug_buffer {
++	struct rkvenc_dev *rkvenc;
++	struct rkvenc_buffer buf;
++};
++
++#define RKVENC_NUM_MMU				2
++
++/* The standards the core encodes. */
++enum rkvenc_codec {
++	RKVENC_H264,
++	RKVENC_HEVC,
++};
++
++/* One frame as the video device hands it to the core. The addresses are
++ * those of the IOMMU of the core. */
++struct rkvenc_frame {
++	enum rkvenc_codec codec;
++
++	/* The source picture: its planes, the SRC_FORMAT register (colour
++	 * format, byte order, range) and, for an RGB source, the colour
++	 * conversion: the SRC_CSC_WEIGHT_Y, _U, _V and SRC_CSC_OFFSET values. */
++	dma_addr_t src[3];
++	unsigned int stride[2];
++	u32 src_format;
++	u32 csc[4];
++	unsigned int width, height;	/* visible; the core pads the picture */
++
++	/* The bit stream buffer. What the core writes follows header_len bytes
++	 * that were written to it already. */
++	dma_addr_t stream;
++	size_t stream_size;
++	size_t header_len;
++
++	/* The reconstruction (compressed: a header and a body) and the
++	 * down-sampled picture of this frame, [0], and of its reference, [1]
++	 * (unused for an intra frame). */
++	struct {
++		dma_addr_t header;
++		dma_addr_t body;
++	} rec[2];
++	dma_addr_t dsp[2];
++
++	bool intra;
++	u32 qp;
++	/* H.264: frame_num, four bits; H.265: the picture order count, sixteen
++	 * bits, zero for an intra frame. */
++	u32 frame_num;
++};
++
++struct rkvenc_frame_result {
++	u32 status;
++	size_t stream_len;
++};
++
++struct rkvenc_dev {
++	struct device *dev;
++	void __iomem *regs;
++	struct clk_bulk_data clocks[3];
++	struct reset_control_bulk_data resets[3];
++	int irq;
++
++	/* The banks of the IOMMU, read only, to tell whether it translates. */
++	void __iomem *mmu[RKVENC_NUM_MMU];
++	unsigned int num_mmu;
++
++	/* The IOMMU of the core, a supplier of this device: its runtime PM
++	 * state decides when the core may be reset. */
++	struct device *iommu_dev;
++
++	/* Interrupt state of the frame being encoded. */
++	spinlock_t lock;
++	wait_queue_head_t wait;
++	u32 irq_status;
++	bool frame_done;
++
++	/* The video device. While the core encodes one of its frames, ctx is
++	 * the context the frame belongs to and the interrupt handler calls
++	 * frame_done_cb() with the interrupt status when the frame ends; the
++	 * bring-up interface starts frames with a NULL ctx. Protected by lock. */
++	struct v4l2_device *v4l2_dev;
++	void *video;
++	struct rkvenc_ctx *ctx;
++	void (*frame_done_cb)(struct rkvenc_dev *rkvenc, struct rkvenc_ctx *ctx,
++			      u32 status);
++	/* Queues of the video device that stream, all contexts together; while
++	 * there are, the bring-up interface leaves the core alone. Protected by
++	 * lock. */
++	unsigned int streaming;
++
++	/* References this driver holds on the power domain, one for every
++	 * queue of the video device that streams and one while the bring-up
++	 * interface has a session open; while there are none the domain is off.
++	 * Both under pm_lock. */
++	struct mutex pm_lock;
++	unsigned int pm_users;
++	bool debug_session;
++
++	/* Bring-up interface (debugfs). */
++	struct dentry *debugfs;
++	u32 debug_reg;
++	struct rkvenc_debug_buffer debug_buffers[RKVENC_NUM_DEBUG_BUFFERS];
++};
++
++static inline u32 rkvenc_read(struct rkvenc_dev *rkvenc, u32 reg)
++{
++	return readl(rkvenc->regs + reg);
++}
++
++static inline void rkvenc_write(struct rkvenc_dev *rkvenc, u32 reg, u32 value)
++{
++	writel(value, rkvenc->regs + reg);
++}
++
++static inline void rkvenc_update(struct rkvenc_dev *rkvenc, u32 reg, u32 mask,
++				 u32 value)
++{
++	rkvenc_write(rkvenc, reg, (rkvenc_read(rkvenc, reg) & ~mask) | (value & mask));
++}
++
++/* rkvenc_drv.c: whether the IOMMU of the core translates, and the start of a
++ * frame that rkvenc_hw_setup() programmed (the bring-up interface passes no
++ * context). */
++bool rkvenc_iommu_translating(struct rkvenc_dev *rkvenc);
++int rkvenc_reset(struct rkvenc_dev *rkvenc);
++int rkvenc_start(struct rkvenc_dev *rkvenc, struct rkvenc_ctx *ctx);
++int rkvenc_power_get(struct rkvenc_dev *rkvenc);
++void rkvenc_power_put(struct rkvenc_dev *rkvenc);
++
++/* rkvenc_hw.c: the frame programming that is the same for every codec, the
++ * window of the coarse motion estimation in the down-sampled reference, and
++ * the result of a frame. */
++void rkvenc_hw_setup(struct rkvenc_dev *rkvenc, const struct rkvenc_frame *frame);
++void rkvenc_me_cache(struct rkvenc_dev *rkvenc, unsigned int pic_w64,
++		     unsigned int cme_h, unsigned int cme_v, unsigned int l2_map);
++void rkvenc_hw_result(struct rkvenc_dev *rkvenc, struct rkvenc_frame_result *result);
++
++
++/* rkvenc_video.c: the V4L2 memory-to-memory device. */
++bool rkvenc_ctx_aborting(const struct rkvenc_ctx *ctx);
++int rkvenc_video_init(struct rkvenc_dev *rkvenc);
++void rkvenc_video_exit(struct rkvenc_dev *rkvenc);
++
++#if IS_ENABLED(CONFIG_DEBUG_FS)
++void rkvenc_debugfs_init(struct rkvenc_dev *rkvenc);
++void rkvenc_debugfs_exit(struct rkvenc_dev *rkvenc);
++#else
++static inline void rkvenc_debugfs_init(struct rkvenc_dev *rkvenc) { }
++static inline void rkvenc_debugfs_exit(struct rkvenc_dev *rkvenc) { }
++#endif
++
++#endif /* __RKVENC_H__ */
++++ b/drivers/media/platform/rockchip/rkvenc/rkvenc_regs.h
+@@ -0,0 +1,418 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * Register map of the VEPU580 video encoder of the Rockchip RK3588 SoC.
++ *
++ * Offsets and field names follow chapter 5 "VPU" of the RK3588 TRM.
++ */
++
++#ifndef __RKVENC_REGS_H__
++#define __RKVENC_REGS_H__
++
++/* The IOMMU (chapter 5.5.1 of the TRM, the MMU0 registers) */
++#define RKVENC_MMU_DTE_ADDR			0x0000
++#define RKVENC_MMU_STATUS			0x0004
++#define RKVENC_MMU_STATUS_PAGING_ENABLED	BIT(0)
++#define RKVENC_MMU_STATUS_PAGE_FAULT_ACTIVE	BIT(1)
++#define RKVENC_MMU_STATUS_PAGE_FAULT_IS_WRITE	BIT(5)
++#define RKVENC_MMU_COMMAND			0x0008
++#define RKVENC_MMU_PAGE_FAULT_ADDR		0x000c
++#define RKVENC_MMU_INT_STATUS			0x0020
++
++/* Control */
++#define VEPU580_VERSION				0x0000
++#define VEPU580_VERSION_SUBVER			GENMASK(7, 0)
++#define VEPU580_VERSION_H264_CAP			BIT(8)
++#define VEPU580_VERSION_HEVC_CAP			BIT(9)
++#define VEPU580_VERSION_BFRAME_CAP			BIT(20)
++#define VEPU580_VERSION_ID				GENMASK(31, 24)
++
++#define VEPU580_ENC_START				0x0010
++/* Bits 9:8 select the working mode (the TRM does not describe them):
++ * 1 starts one frame in register configuration mode, with the link table
++ * node count in bits 7:0 left at zero. */
++#define VEPU580_ENC_START_CMD_REGISTER_MODE		1
++#define VEPU580_ENC_START_CMD				GENMASK(9, 8)
++#define VEPU580_ENC_START_NODE_NUM			GENMASK(7, 0)
++
++#define VEPU580_ENC_CLEAR				0x0014
++#define VEPU580_ENC_CLEAR_SAFE				BIT(0)
++#define VEPU580_ENC_CLEAR_FORCE				BIT(1)
++
++#define VEPU580_INT_ENABLE				0x0020
++#define VEPU580_INT_MASK				0x0024
++#define VEPU580_INT_CLEAR				0x0028
++#define VEPU580_INT_STATUS				0x002c
++#define VEPU580_INT_FRAME_DONE				BIT(0)
++#define VEPU580_INT_NODE_DONE				BIT(1)
++#define VEPU580_INT_SAFE_CLEAR_DONE			BIT(2)
++#define VEPU580_INT_SLICE_DONE				BIT(3)
++#define VEPU580_INT_STREAM_OVERFLOW			BIT(4)
++#define VEPU580_INT_WRITE_RESPONSE_OVERFLOW		BIT(5)
++#define VEPU580_INT_WRITE_ERROR				BIT(6)
++#define VEPU580_INT_READ_ERROR				BIT(7)
++#define VEPU580_INT_WATCHDOG				BIT(8)
++#define VEPU580_INT_TABLE_ERROR				BIT(9)
++#define VEPU580_INT_ERRORS				(VEPU580_INT_STREAM_OVERFLOW | \
++							 VEPU580_INT_WRITE_RESPONSE_OVERFLOW | \
++							 VEPU580_INT_WRITE_ERROR | \
++							 VEPU580_INT_READ_ERROR | \
++							 VEPU580_INT_WATCHDOG | \
++							 VEPU580_INT_TABLE_ERROR)
++
++#define VEPU580_BUS_ENDIAN				0x0030
++#define VEPU580_BUS_CFG				0x0034
++#define VEPU580_WATCHDOG				0x0038
++#define VEPU580_CORE_ID					0x005c
++#define VEPU580_TABLE_BASE_ADDR				0x0070
++
++/* Frame configuration */
++#define VEPU580_SRC_ADDR0				0x0280
++#define VEPU580_SRC_ADDR1				0x0284
++#define VEPU580_SRC_ADDR2				0x0288
++#define VEPU580_REC_WRITE_ADDR_HEADER			0x028c
++#define VEPU580_REC_WRITE_ADDR_BODY			0x0290
++#define VEPU580_REC_READ_ADDR_HEADER			0x0294
++#define VEPU580_REC_READ_ADDR_BODY			0x0298
++#define VEPU580_COLMV_WRITE_ADDR			0x029c
++#define VEPU580_COLMV_READ_ADDR				0x02a0
++#define VEPU580_DOWNSAMPLED_WRITE_ADDR			0x02a4
++#define VEPU580_DOWNSAMPLED_READ_ADDR			0x02a8
++#define VEPU580_ME_INFO_WRITE_ADDR			0x02ac
++#define VEPU580_STREAM_TOP_ADDR				0x02b0
++#define VEPU580_STREAM_BOTTOM_ADDR			0x02b4
++#define VEPU580_STREAM_READ_ADDR			0x02b8
++#define VEPU580_STREAM_WRITE_ADDR			0x02bc
++#define VEPU580_TILE_WRITE_ADDR				0x02c0
++#define VEPU580_TILE_READ_ADDR				0x02c4
++#define VEPU580_ROI_BASE_ADDR				0x02c8
++#define VEPU580_ROI_QP_ADDR				0x02cc
++#define VEPU580_ROI_AMV_ADDR				0x02d0
++#define VEPU580_ROI_FMV_ADDR				0x02d4
++#define VEPU580_LINEBUF_TOP_ADDR			0x02d8
++#define VEPU580_LINEBUF_BOTTOM_ADDR			0x02dc
++
++#define VEPU580_COMMON_CFG				0x0300
++#define VEPU580_COMMON_CFG_STANDARD_HEVC		BIT(0)
++#define VEPU580_COMMON_CFG_ROI_ENABLE			BIT(1)
++#define VEPU580_COMMON_CFG_CURR_FRAME_REFERENCED		BIT(2)
++#define VEPU580_COMMON_CFG_STORE_ME_INFO		BIT(3)
++#define VEPU580_COMMON_CFG_STREAM_START_CODE_PREFIX	BIT(4)
++#define VEPU580_COMMON_CFG_FRAME_QP			GENMASK(13, 8)
++#define VEPU580_COMMON_CFG_NUM_PIC_TOTAL_CUR		GENMASK(18, 14)	/* H.265: NumPicTotalCurr */
++#define VEPU580_COMMON_CFG_LOG2_CTU_NUM		GENMASK(23, 19)	/* H.265 */
++#define VEPU580_COMMON_CFG_REC_FBC_DISABLE		BIT(31)
++
++#define VEPU580_RESOLUTION				0x0310
++#define VEPU580_RESOLUTION_WIDTH_G8_MINUS1		GENMASK(10, 0)
++#define VEPU580_RESOLUTION_HEIGHT_G8_MINUS1		GENMASK(26, 16)
++
++#define VEPU580_SRC_EXTENSION				0x0314
++#define VEPU580_SRC_WIDTH_FILL				GENMASK(5, 0)
++#define VEPU580_SRC_HEIGHT_FILL				GENMASK(21, 16)
++
++#define VEPU580_SRC_FORMAT				0x0318
++#define VEPU580_SRC_FORMAT_OUTPUT_420			BIT(7)
++#define VEPU580_SRC_FORMAT_FULL_RANGE			BIT(6)
++#define VEPU580_SRC_FORMAT_COLOR				GENMASK(5, 2)
++#define VEPU580_SRC_COLOR_ARGB8888			0
++#define VEPU580_SRC_COLOR_RGB888			1
++#define VEPU580_SRC_COLOR_RGB565			2
++#define VEPU580_SRC_COLOR_YUV422_SEMIPLANAR		4
++#define VEPU580_SRC_COLOR_YUV422_PLANAR			5
++#define VEPU580_SRC_COLOR_YUV420_SEMIPLANAR		6
++#define VEPU580_SRC_COLOR_YUV420_PLANAR			7
++#define VEPU580_SRC_COLOR_YUYV422			8
++#define VEPU580_SRC_COLOR_UYVY422			9
++#define VEPU580_SRC_COLOR_YUV400			10
++#define VEPU580_SRC_COLOR_YUV444_SEMIPLANAR		12
++#define VEPU580_SRC_COLOR_YUV444_PLANAR			13
++#define VEPU580_SRC_FORMAT_SWAP_R_B_U_V			BIT(1)
++#define VEPU580_SRC_FORMAT_SWAP_ALPHA			BIT(0)
++
++#define VEPU580_SRC_CSC_WEIGHT_Y			0x031c
++#define VEPU580_SRC_CSC_WEIGHT_U			0x0320
++#define VEPU580_SRC_CSC_WEIGHT_V			0x0324
++#define VEPU580_SRC_CSC_OFFSET				0x0328
++#define VEPU580_SRC_CSC_WEIGHT_R				GENMASK(26, 18)
++#define VEPU580_SRC_CSC_WEIGHT_G				GENMASK(17, 9)
++#define VEPU580_SRC_CSC_WEIGHT_B				GENMASK(8, 0)
++#define VEPU580_SRC_CSC_OFFSET_Y				GENMASK(20, 16)
++#define VEPU580_SRC_CSC_OFFSET_U				GENMASK(15, 8)
++#define VEPU580_SRC_CSC_OFFSET_V				GENMASK(7, 0)
++
++#define VEPU580_SRC_PROCESS				0x032c
++#define VEPU580_SRC_PROCESS_TEXTURE_ANALYSIS		BIT(29)	/* the vendor HAL sets it for H.265 */
++#define VEPU580_SRC_PROCESS_AFBC_DECOMPRESS		BIT(30)
++#define VEPU580_SRC_OFFSET				0x0330
++#define VEPU580_SRC_OFFSET_Y				GENMASK(29, 16)
++#define VEPU580_SRC_OFFSET_X				GENMASK(13, 0)
++#define VEPU580_SRC_STRIDE0				0x0334
++#define VEPU580_SRC_STRIDE0_MASK				GENMASK(16, 0)
++#define VEPU580_SRC_STRIDE1				0x0338
++#define VEPU580_SRC_STRIDE1_MASK				GENMASK(15, 0)
++
++/* Rate control */
++#define VEPU580_RC_CFG					0x0350
++#define VEPU580_RC_CFG_ENABLE				BIT(0)
++#define VEPU580_RC_CFG_ADAPTIVE_QP			BIT(1)
++#define VEPU580_RC_CFG_ADAPTIVE_QP_MODE			BIT(2)
++#define VEPU580_RC_CFG_INTERVAL				GENMASK(31, 12)
++#define VEPU580_RC_QP					0x0354
++#define VEPU580_RC_QP_RANGE				GENMASK(19, 16)
++#define VEPU580_RC_QP_MAX				GENMASK(25, 20)
++#define VEPU580_RC_QP_MIN				GENMASK(31, 26)
++#define VEPU580_RC_TARGET				0x0358
++#define VEPU580_RC_TARGET_BITS				GENMASK(19, 0)
++
++#define VEPU580_SLICE_SPLIT				0x0360
++#define VEPU580_SLICE_SPLIT_ENABLE			BIT(0)
++#define VEPU580_SLICE_SPLIT_BY_MB			BIT(1)
++#define VEPU580_SLICE_SPLIT_COMPENSATE			BIT(2)
++#define VEPU580_SLICE_SPLIT_FLUSH			BIT(3)
++#define VEPU580_SLICE_SPLIT_MAX_NUM_MINUS1		GENMASK(30, 16)
++#define VEPU580_SLICE_SPLIT_BYTES				0x0364
++#define VEPU580_SLICE_SPLIT_BYTES_MASK			GENMASK(19, 0)
++#define VEPU580_SLICE_SPLIT_COUNT				0x0368
++#define VEPU580_SLICE_SPLIT_COUNT_MINUS1			GENMASK(19, 0)
++
++#define VEPU580_ME_RANGE					0x0370
++#define VEPU580_ME_RANGE_CME_H				GENMASK(3, 0)
++#define VEPU580_ME_RANGE_CME_V				GENMASK(7, 4)
++#define VEPU580_ME_RANGE_RME_H				GENMASK(10, 8)
++#define VEPU580_ME_RANGE_RME_V				GENMASK(13, 11)
++#define VEPU580_ME_RANGE_FRAME_NUM_DELTA		GENMASK(31, 16)	/* H.265 */
++#define VEPU580_ME_CFG					0x0374
++#define VEPU580_ME_CFG_PMV_MIN_DIST_H			GENMASK(7, 0)
++#define VEPU580_ME_CFG_PMV_MIN_DIST_V			GENMASK(15, 8)
++#define VEPU580_ME_CFG_PMV_NUM				GENMASK(19, 18)
++#define VEPU580_ME_CFG_H264_MV_LEVEL_LIMIT		GENMASK(17, 16)
++#define VEPU580_ME_CFG_H264_RME_DISABLE			GENMASK(24, 22)
++#define VEPU580_ME_CFG_H264_FME_DISABLE			GENMASK(29, 27)
++#define VEPU580_ME_CACHE					0x0378
++#define VEPU580_ME_CACHE_CME_LINEBUF_W			GENMASK(26, 18)
++#define VEPU580_ME_CACHE_L2_MAP				GENMASK(17, 16)
++#define VEPU580_ME_CACHE_CME_RAMA_H				GENMASK(15, 11)
++#define VEPU580_ME_CACHE_CME_RAMA_MAX			GENMASK(10, 0)
++#define VEPU580_GLOBAL_MV					0x0380
++#define VEPU580_GLOBAL_MV_X				GENMASK(12, 0)
++#define VEPU580_GLOBAL_MV_Y				GENMASK(28, 16)
++#define VEPU580_ROI_ENABLE				0x0390
++#define VEPU580_RDO_CFG_H264				0x03a0
++#define VEPU580_RDO_CFG_H264_RDO_MASK			GENMASK(12, 5)
++#define VEPU580_RDO_CFG_H264_CHROMA_COST_ADJUST		BIT(13)
++#define VEPU580_RDO_CFG_H264_ANTI_RING			BIT(15)
++#define VEPU580_RDO_CFG_H264_INTRA_ANTI_FLICKER		BIT(19)
++#define VEPU580_RDO_CFG_H264_SCALING_LIST			GENMASK(21, 20)
++#define VEPU580_RDO_CFG_H264_RECT_SIZE			BIT(0)	/* SDK */
++#define VEPU580_RDO_CFG_H264_INTER_4X4			BIT(1)	/* SDK */
++#define VEPU580_RDO_CFG_H264_VLC_LIMIT			BIT(3)	/* SDK */
++#define VEPU580_RDO_CFG_H264_CHROMA_SPECIAL		BIT(4)	/* SDK */
++#define VEPU580_SCALING_LIST_FLAT			0
++#define VEPU580_SCALING_LIST_DEFAULT			1
++#define VEPU580_SCALING_LIST_USER			2
++#define VEPU580_INTRA_PRED_COST				0x03a4
++#define VEPU580_INTRA_PRED_COST_LUMA_VARIANCE		GENMASK(11, 0)
++#define VEPU580_INTRA_PRED_COST_CHROMA_VARIANCE		GENMASK(27, 16)
++
++/* Syntax of the generated headers */
++#define VEPU580_NAL					0x03b0
++#define VEPU580_NAL_H264_REF_IDC				GENMASK(1, 0)
++#define VEPU580_NAL_H264_TYPE				GENMASK(6, 2)
++#define VEPU580_SPS_H264				0x03b4
++#define VEPU580_SPS_H264_LOG2_MAX_FRAME_NUM_MINUS4		GENMASK(3, 0)
++#define VEPU580_SPS_H264_DIRECT_8X8_INFERENCE		BIT(4)
++#define VEPU580_SPS_H264_LOG2_MAX_POC_LSB_MINUS4		GENMASK(8, 5)
++#define VEPU580_PPS_H264				0x03b8
++#define VEPU580_PPS_H264_CABAC				BIT(0)
++#define VEPU580_PPS_H264_TRANSFORM_8X8			BIT(1)
++#define VEPU580_PPS_H264_CONSTRAINED_INTRA_PRED		BIT(2)
++#define VEPU580_PPS_H264_NUM_REF_L0_MINUS1			GENMASK(4, 3)
++#define VEPU580_PPS_H264_NUM_REF_L1_MINUS1			GENMASK(6, 5)
++/* pic_init_qp itself (26 here), not its difference: the core signals the
++ * QP of a frame as slice_qp_delta = qp - pic_init_qp. */
++#define VEPU580_PPS_H264_INIT_QP				GENMASK(12, 7)
++#define VEPU580_PPS_H264_CHROMA_QP_OFFSET_CB		GENMASK(17, 13)
++#define VEPU580_PPS_H264_CHROMA_QP_OFFSET_CR		GENMASK(22, 18)
++#define VEPU580_PPS_H264_WEIGHTED_PRED			BIT(23)
++#define VEPU580_PPS_H264_DEBLOCKING_CONTROL_PRESENT		BIT(24)
++#define VEPU580_SLICE0_H264				0x03bc
++#define VEPU580_SLICE0_H264_TYPE				GENMASK(1, 0)
++#define VEPU580_SLICE0_H264_TYPE_P				0
++#define VEPU580_SLICE0_H264_TYPE_B				1
++#define VEPU580_SLICE0_H264_TYPE_I				2
++#define VEPU580_SLICE0_H264_PPS_ID				GENMASK(9, 2)
++#define VEPU580_SLICE0_H264_DIRECT_SPATIAL			BIT(10)
++#define VEPU580_SLICE0_H264_NUM_REF_OVERRIDE			BIT(11)
++#define VEPU580_SLICE0_H264_CABAC_INIT_IDC			GENMASK(13, 12)
++#define VEPU580_SLICE0_H264_FRAME_NUM			GENMASK(31, 16)
++#define VEPU580_SLICE1_H264				0x03c0
++#define VEPU580_SLICE1_H264_IDR_PIC_ID			GENMASK(15, 0)
++#define VEPU580_SLICE1_H264_POC_LSB			GENMASK(31, 16)
++#define VEPU580_SLICE2_H264				0x03c4
++#define VEPU580_SLICE2_H264_REORDER_IDC			GENMASK(1, 0)
++#define VEPU580_SLICE2_H264_REORDER_L0			BIT(2)
++#define VEPU580_SLICE2_H264_BETA_OFFSET_DIV2			GENMASK(6, 3)
++#define VEPU580_SLICE2_H264_ALPHA_OFFSET_DIV2		GENMASK(10, 7)
++#define VEPU580_SLICE2_H264_DISABLE_DEBLOCKING_IDC		GENMASK(12, 11)
++#define VEPU580_SLICE2_H264_REORDER_PIC_NUM			GENMASK(31, 16)
++#define VEPU580_REF_MGMT0_H264				0x03c8
++#define VEPU580_REF_MGMT0_H264_NO_OUTPUT_OF_PRIOR		BIT(0)
++#define VEPU580_REF_MGMT0_H264_LONG_TERM_REF			BIT(1)
++#define VEPU580_REF_MGMT0_H264_ADAPTIVE_MARKING		BIT(2)
++#define VEPU580_REF_MGMT0_H264_MMCO4_FIRST			BIT(3)
++#define VEPU580_REF_MGMT0_H264_MMCO0_TYPE			GENMASK(6, 4)
++#define VEPU580_REF_MGMT0_H264_MMCO0_PARAM			GENMASK(22, 7)
++#define VEPU580_REF_MGMT0_H264_MMCO1_TYPE			GENMASK(25, 23)
++#define VEPU580_REF_MGMT0_H264_MMCO2_TYPE			GENMASK(28, 26)
++#define VEPU580_REF_MGMT1_H264				0x03cc
++#define VEPU580_REF_MGMT2_H264				0x03d0
++#define VEPU580_SLICE_LINES_H264				0x03f0
++#define VEPU580_SLICE_LINES_H264_MV_LIMIT_THRESHOLD		GENMASK(13, 0)
++#define VEPU580_SLICE_LINES_H264_MV_LIMIT_ENABLE		BIT(14)
++#define VEPU580_SLICE_LINES_H264_CUT_ACROSS_LINES		BIT(31)
++
++/* Status */
++#define VEPU580_STATUS_STREAM_LENGTH			0x4000
++#define VEPU580_STATUS_STREAM_LENGTH_H8			GENMASK(7, 0)
++#define VEPU580_STATUS_SSE_L16				GENMASK(31, 16)
++#define VEPU580_STATUS_SSE_H32				0x4008
++#define VEPU580_STATUS_ENCODER				0x4020
++#define VEPU580_STATUS_ENCODER_STATE			GENMASK(1, 0)
++#define VEPU580_STATUS_SAFE_CLEAR_ACTIVE			BIT(2)
++#define VEPU580_STATUS_TABLE				0x4024
++#define VEPU580_STATUS_NODE_ADDR				0x4028
++#define VEPU580_STATUS_STREAM				0x402c
++#define VEPU580_STATUS_STREAM_WRITE_ADDR			GENMASK(30, 3)
++#define VEPU580_STATUS_STREAM_OVERFLOW			BIT(1)
++#define VEPU580_STATUS_BUS				0x4030
++#define VEPU580_STATUS_BUS_AXI_READ_ERROR			GENMASK(30, 24)
++#define VEPU580_STATUS_BUS_AXI_WRITE_ERROR			GENMASK(23, 16)
++#define VEPU580_STATUS_SLICE_NUM				0x4034
++#define VEPU580_STATUS_SLICE_LENGTH			0x4038
++#define VEPU580_STATUS_QP_SUM				0x400c
++
++/* Syntax of the generated headers: H.265 (the same registers as above, read
++ * by the core according to the standard it encodes) */
++#define VEPU580_RDO_CFG_HEVC				0x03a0
++#define VEPU580_RDO_CFG_HEVC_CHROMA_SPECIAL		BIT(2)
++#define VEPU580_RDO_CFG_HEVC_CU_INTER			GENMASK(14, 3)	/* candidates of 8, 16, 32 and 64 */
++#define VEPU580_RDO_CFG_HEVC_CU_INTRA			GENMASK(22, 19)	/* 4, 8, 16 and 32 */
++#define VEPU580_RDO_CFG_HEVC_CHROMA_COST_ADJUST		BIT(23)
++#define VEPU580_RDO_CFG_HEVC_SCALING_LIST		GENMASK(25, 24)
++#define VEPU580_NAL_HEVC_TYPE				GENMASK(5, 0)
++#define VEPU580_NAL_HEVC_TRAIL_R			1
++#define VEPU580_NAL_HEVC_IDR_W_RADL			19
++#define VEPU580_SPS_HEVC_SAMPLE_ADAPTIVE_OFFSET		BIT(0)
++#define VEPU580_SPS_HEVC_NUM_SHORT_TERM_REF_PIC_SETS	GENMASK(7, 1)
++#define VEPU580_SPS_HEVC_LONG_TERM_REF_PICS_PRESENT	BIT(8)
++#define VEPU580_SPS_HEVC_TEMPORAL_MVP			BIT(15)
++#define VEPU580_SPS_HEVC_LOG2_MAX_POC_LSB_MINUS4	GENMASK(19, 16)
++#define VEPU580_SPS_HEVC_STRONG_INTRA_SMOOTHING		BIT(20)
++#define VEPU580_PPS_HEVC_DEPENDENT_SLICE_SEGMENTS	BIT(0)
++#define VEPU580_PPS_HEVC_OUTPUT_FLAG_PRESENT		BIT(1)
++#define VEPU580_PPS_HEVC_NUM_EXTRA_SLICE_HEADER_BITS	GENMASK(4, 2)
++#define VEPU580_PPS_HEVC_SIGN_DATA_HIDING		BIT(5)
++#define VEPU580_PPS_HEVC_CABAC_INIT_PRESENT		BIT(6)
++#define VEPU580_PPS_HEVC_CU_QP_DELTA_ENABLED		BIT(13)
++#define VEPU580_PPS_HEVC_SLICE_CHROMA_QP_OFFSETS_PRESENT	BIT(14)
++#define VEPU580_PPS_HEVC_LOOP_FILTER_ACROSS_SLICES	BIT(15)
++#define VEPU580_PPS_HEVC_DEBLOCKING_OVERRIDE_ENABLED	BIT(16)
++#define VEPU580_PPS_HEVC_LISTS_MODIFICATION_PRESENT	BIT(17)
++#define VEPU580_PPS_HEVC_SLICE_HEADER_EXTENSION_PRESENT	BIT(18)
++#define VEPU580_PPS_HEVC_CU_QP_DELTA_DEPTH		GENMASK(20, 19)
++#define VEPU580_PPS_HEVC_LOOP_FILTER_ACROSS_TILES	BIT(21)
++#define VEPU580_SLICE0_HEVC_CABAC_INIT_FLAG		BIT(0)
++#define VEPU580_SLICE0_HEVC_MERGE_UP			BIT(2)
++#define VEPU580_SLICE0_HEVC_MERGE_LEFT			BIT(3)
++#define VEPU580_SLICE0_HEVC_LIST_MODIFICATION_L0	BIT(5)
++#define VEPU580_SLICE0_HEVC_NUM_REF_IDX_L1_MINUS1	GENMASK(7, 6)
++#define VEPU580_SLICE0_HEVC_NUM_REF_IDX_L0_MINUS1	GENMASK(9, 8)
++#define VEPU580_SLICE0_HEVC_NUM_REF_IDX_OVERRIDE	BIT(10)
++#define VEPU580_SLICE0_HEVC_SAO_CHROMA			BIT(11)
++#define VEPU580_SLICE0_HEVC_SAO_LUMA			BIT(12)
++#define VEPU580_SLICE0_HEVC_TEMPORAL_MVP		BIT(13)
++#define VEPU580_SLICE0_HEVC_PICTURE_OUTPUT		BIT(14)
++#define VEPU580_SLICE0_HEVC_TYPE			GENMASK(16, 15)
++#define VEPU580_SLICE0_HEVC_TYPE_B			0
++#define VEPU580_SLICE0_HEVC_TYPE_P			1
++#define VEPU580_SLICE0_HEVC_TYPE_I			2
++#define VEPU580_SLICE0_HEVC_PPS_ID			GENMASK(30, 25)
++#define VEPU580_SLICE0_HEVC_NO_OUTPUT_OF_PRIOR_PICS	BIT(31)
++#define VEPU580_SLICE1_HEVC_TC_OFFSET_DIV2		GENMASK(3, 0)
++#define VEPU580_SLICE1_HEVC_BETA_OFFSET_DIV2		GENMASK(7, 4)
++#define VEPU580_SLICE1_HEVC_LOOP_FILTER_ACROSS_SLICES	BIT(8)
++#define VEPU580_SLICE1_HEVC_DEBLOCKING_DISABLED		BIT(9)
++#define VEPU580_SLICE1_HEVC_DEBLOCKING_OVERRIDE		BIT(10)
++#define VEPU580_SLICE1_HEVC_CB_QP_OFFSET		GENMASK(15, 11)
++#define VEPU580_SLICE1_HEVC_QP				GENMASK(21, 16)
++#define VEPU580_SLICE1_HEVC_MAX_MERGE_CAND		GENMASK(23, 22)
++#define VEPU580_SLICE1_HEVC_COLLOCATED_REF_IDX		BIT(25)
++#define VEPU580_SLICE1_HEVC_COLLOCATED_FROM_L0		BIT(26)
++#define VEPU580_SLICE1_HEVC_LIST_ENTRY_L0		GENMASK(30, 27)
++#define VEPU580_SLICE2_HEVC_POC_LSB			GENMASK(15, 0)
++#define VEPU580_SLICE2_HEVC_HEADER_EXTENSION_LENGTH	GENMASK(24, 16)
++#define VEPU580_REFS0_HEVC_SHORT_TERM_SET_IN_SPS	BIT(0)
++#define VEPU580_REFS1_HEVC_USED_BY_CURR_S0		GENMASK(3, 0)
++#define VEPU580_REFS1_HEVC_NUM_POSITIVE_PICS		BIT(4)
++#define VEPU580_REFS1_HEVC_NUM_NEGATIVE_PICS		GENMASK(9, 5)
++#define VEPU580_TILE_HEVC				0x03f0
++#define VEPU580_TILE_HEVC_ENABLE			BIT(31)
++#define VEPU580_TILE_HEVC_HEIGHT_MINUS1			GENMASK(23, 16)
++#define VEPU580_TILE_HEVC_WIDTH_MINUS1			GENMASK(7, 0)
++#define VEPU580_TILE_POS_HEVC				0x03f4
++#define VEPU580_TILE_POS_HEVC_Y				GENMASK(23, 16)
++#define VEPU580_TILE_POS_HEVC_X				GENMASK(7, 0)
++#define VEPU580_PPS_HEVC_INIT_QP			GENMASK(12, 7)
++
++/* The addresses of the syntax registers, the same for both standards */
++#define VEPU580_SPS					0x03b4
++#define VEPU580_PPS					0x03b8
++#define VEPU580_SLICE0					0x03bc
++#define VEPU580_SLICE1					0x03c0
++#define VEPU580_SLICE2					0x03c4
++#define VEPU580_REFS0					0x03c8
++#define VEPU580_REFS1					0x03cc
++#define VEPU580_REFS2					0x03d0
++#define VEPU580_REFS3					0x03d4
++#define VEPU580_LONG_REFS0				0x03d8
++#define VEPU580_LONG_REFS1				0x03dc
++#define VEPU580_INTRA_CLASS_EXT			0x1c00	/* 0x1c00-0x1cd0 */
++
++/* The sections the TRM V1.0 leaves out (the SDK names them): the weight of
++ * the SATD cost for every QP, and the classification of intra blocks */
++#define VEPU580_SATD_WEIGHT_QP(X)			(0x1800 + (X) * 4)	/* 52 entries */
++#define VEPU580_INTRA_CLASS				0x1b00	/* 0x1b00-0x1b44, 0x1c00-0x1c90, 0x1ca0, 0x1cb0-0x1cd0 */
++
++/* Control */
++#define VEPU580_FUNC_ENABLE				0x0054	/* SDK */
++#define VEPU580_FUNC_ENABLE_SRAM_CLOCK_GATING		BIT(3)	/* set at reset */
++#define VEPU580_FUNC_ENABLE_ENC_DONE_TMVP		BIT(2)
++#define VEPU580_FUNC_ENABLE_HW_RESET			BIT(1)
++#define VEPU580_FUNC_ENABLE_CLOCK				BIT(0)
++#define VEPU580_DBUS_ENDIAN_BITSTREAM			GENMASK(14, 12)
++#define VEPU580_DBUS_CFG_DOWN_SAMPLE_OUTSTANDING	BIT(7)
++
++/* Rate control and KLUT section */
++#define VEPU580_ROI_QP_MINMAX(X)				(0x1030 + (X) * 4)	/* four words of five 6 bit fields */
++#define VEPU580_ROI_QP_FIELD(X)				((X) * 6)
++#define VEPU580_ROI_QP_MAX_AREA7				GENMASK(5, 0)
++#define VEPU580_ROI_QP_MODE				GENMASK(31, 30)
++#define VEPU580_MADI_CFG				0x1040
++#define VEPU580_MADI_THRESHOLD				GENMASK(23, 16)
++#define VEPU580_KLUT_OFFSET				0x1080	/* SDK */
++#define VEPU580_KLUT_CHROMA_OFFSET			GENMASK(2, 0)
++#define VEPU580_KLUT_WEIGHT				0x1084	/* SDK: 24 words, chroma weights */
++
++/* Parameter section (SDK: the TRM V1.0 leaves it out) */
++#define VEPU580_INTRA_COST				0x1700	/* 0x1700-0x1728 */
++#define VEPU580_ATR					0x1740	/* 0x1740, 0x1744, 0x1750-0x1758 */
++#define VEPU580_CIME_CFG				0x1760	/* 0x1760-0x177c */
++#define VEPU580_RDO_WEIGHT_QP(X)				(0x1900 + (X) * 4)	/* SDK: 52 entries */
++
++/* Subjective adjust section (SDK) */
++#define VEPU580_RDO_SUBJECTIVE				0x2000
++#define VEPU580_RDO_SUBJECTIVE_ADAPTIVE_PSKIP		BIT(0)
++#define VEPU580_RDO_INTRA					0x20cc	/* 0x20cc-0x20f0 */
++#define VEPU580_RDO_SKIP					0x211c	/* 0x211c-0x2140 */
++
++#endif /* __RKVENC_REGS_H__ */
++++ b/drivers/media/platform/rockchip/rkvenc/rkvenc_drv.c
+@@ -0,0 +1,866 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Rockchip RK3588 H.264/H.265 video encoder (VEPU580) driver
++ *
++ * Copyright (C) 2026 The LineageOS Project
++ *
++ * The encoder has one register block per core. A frame is encoded by
++ * programming the frame configuration, the syntax of the headers it
++ * generates and the buffers, then starting it and waiting for the frame
++ * interrupt. Chapter 5 of the RK3588 TRM describes all of this.
++ */
++
++#include <linux/bitfield.h>
++#include <linux/debugfs.h>
++#include <linux/delay.h>
++#include <linux/device.h>
++#include <linux/err.h>
++#include <linux/fs.h>
++#include <linux/interrupt.h>
++#include <linux/of.h>
++#include <linux/of_address.h>
++#include <linux/of_platform.h>
++#include <linux/module.h>
++#include <linux/overflow.h>
++#include <linux/platform_device.h>
++#include <linux/pm_runtime.h>
++#include <linux/seq_file.h>
++
++#include "rkvenc.h"
++
++static const struct clk_bulk_data rkvenc_clocks[] = {
++	{ .id = "axi" },
++	{ .id = "ahb" },
++	{ .id = "core" },
++};
++
++static const struct reset_control_bulk_data rkvenc_resets[] = {
++	{ .id = "axi" },
++	{ .id = "ahb" },
++	{ .id = "core" },
++};
++
++static irqreturn_t rkvenc_irq_handler(int irq, void *priv)
++{
++	struct rkvenc_dev *rkvenc = priv;
++	void (*frame_done)(struct rkvenc_dev *rkvenc, struct rkvenc_ctx *ctx,
++			   u32 status);
++	struct rkvenc_ctx *ctx;
++	u32 status = rkvenc_read(rkvenc, VEPU580_INT_STATUS);
++
++	if (!status)
++		return IRQ_NONE;
++
++	rkvenc_write(rkvenc, VEPU580_INT_CLEAR, status);
++	if (rkvenc_read(rkvenc, VEPU580_INT_STATUS)) {
++		/* The condition outlives the clear: mask it, or the line stays
++		 * asserted and the interrupt storms. */
++		u32 mask = rkvenc_read(rkvenc, VEPU580_INT_MASK);
++
++		rkvenc_write(rkvenc, VEPU580_INT_MASK, mask | status);
++		dev_warn_ratelimited(rkvenc->dev, "interrupt 0x%08x could not be cleared\n",
++				     status);
++	}
++
++	spin_lock(&rkvenc->lock);
++	rkvenc->irq_status = status;
++	rkvenc->frame_done = true;
++	ctx = rkvenc->ctx;
++	rkvenc->ctx = NULL;
++	frame_done = rkvenc->frame_done_cb;
++	spin_unlock(&rkvenc->lock);
++	wake_up_all(&rkvenc->wait);
++
++	/* The frame of the video device ends here, in this context. */
++	if (ctx && frame_done)
++		frame_done(rkvenc, ctx, status);
++
++	return IRQ_HANDLED;
++}
++
++static int __maybe_unused rkvenc_runtime_suspend(struct device *dev)
++{
++	struct rkvenc_dev *rkvenc = dev_get_drvdata(dev);
++
++	clk_bulk_disable_unprepare(ARRAY_SIZE(rkvenc->clocks), rkvenc->clocks);
++
++	return 0;
++}
++
++static int __maybe_unused rkvenc_runtime_resume(struct device *dev)
++{
++	struct rkvenc_dev *rkvenc = dev_get_drvdata(dev);
++
++	return clk_bulk_prepare_enable(ARRAY_SIZE(rkvenc->clocks), rkvenc->clocks);
++}
++
++static const struct dev_pm_ops rkvenc_pm_ops = {
++	SET_RUNTIME_PM_OPS(rkvenc_runtime_suspend, rkvenc_runtime_resume, NULL)
++};
++
++static void rkvenc_action_reset(struct rkvenc_dev *rkvenc)
++{
++	reset_control_bulk_assert(ARRAY_SIZE(rkvenc->resets), rkvenc->resets);
++	udelay(10);
++	reset_control_bulk_deassert(ARRAY_SIZE(rkvenc->resets), rkvenc->resets);
++}
++
++static int rkvenc_iommu_map_banks(struct rkvenc_dev *rkvenc)
++{
++	struct platform_device *iommu;
++	struct device_node *np;
++	struct resource res;
++	unsigned int i = 0;
++	int ret = 0;
++
++	np = of_parse_phandle(rkvenc->dev->of_node, "iommus", 0);
++	if (!np)
++		return 0;
++
++	iommu = of_find_device_by_node(np);
++	if (iommu) {
++		rkvenc->iommu_dev = get_device(&iommu->dev);
++		platform_device_put(iommu);
++	}
++
++	while (i < RKVENC_NUM_MMU && of_address_to_resource(np, i, &res) == 0) {
++		rkvenc->mmu[i] = devm_ioremap(rkvenc->dev, res.start, resource_size(&res));
++		if (!rkvenc->mmu[i]) {
++			ret = -ENOMEM;
++			break;
++		}
++		i++;
++	}
++	rkvenc->num_mmu = i;
++	of_node_put(np);
++
++	return ret;
++}
++
++bool rkvenc_iommu_translating(struct rkvenc_dev *rkvenc)
++{
++	unsigned int i;
++
++	if (!rkvenc->num_mmu)
++		return true;
++
++	for (i = 0; i < rkvenc->num_mmu; i++) {
++		u32 status = readl(rkvenc->mmu[i] + RKVENC_MMU_STATUS);
++
++		if (!(status & RKVENC_MMU_STATUS_PAGING_ENABLED) ||
++		    !readl(rkvenc->mmu[i] + RKVENC_MMU_DTE_ADDR))
++			return false;
++	}
++
++	return true;
++}
++
++static bool rkvenc_iommu_suspended(struct rkvenc_dev *rkvenc)
++{
++	return !rkvenc->iommu_dev || pm_runtime_suspended(rkvenc->iommu_dev);
++}
++
++/* The power domain. This driver holds a reference for every queue of the
++ * video device that streams and for a session of the bring-up interface;
++ * while there is none the domain is off, and with it the registers and the
++ * buffers' translation: a frame programs all of its registers, and the IOMMU
++ * maps buffers whether it is powered or not. The IOMMU of the core is
++ * powered with the domain and enables its translation in its own resume,
++ * which the driver core runs before this device resumes. */
++
++/* pm_lock held. */
++static int power_ref(struct rkvenc_dev *rkvenc)
++{
++	int ret = 0;
++
++	if (!rkvenc->pm_users) {
++		ret = pm_runtime_resume_and_get(rkvenc->dev);
++		if (ret)
++			return ret;
++	}
++	rkvenc->pm_users++;
++
++	return 0;
++}
++
++/* pm_lock held. */
++static void power_unref(struct rkvenc_dev *rkvenc)
++{
++	if (rkvenc->pm_users && !--rkvenc->pm_users)
++		pm_runtime_put_sync_suspend(rkvenc->dev);
++}
++
++int rkvenc_power_get(struct rkvenc_dev *rkvenc)
++{
++	int ret;
++
++	mutex_lock(&rkvenc->pm_lock);
++	ret = power_ref(rkvenc);
++	mutex_unlock(&rkvenc->pm_lock);
++
++	return ret;
++}
++
++void rkvenc_power_put(struct rkvenc_dev *rkvenc)
++{
++	mutex_lock(&rkvenc->pm_lock);
++	power_unref(rkvenc);
++	mutex_unlock(&rkvenc->pm_lock);
++}
++
++/* A session of the bring-up interface keeps the domain on from the first
++ * register access until "release": its registers are set one by one, from
++ * separate processes, and stay as they are between frames. */
++static int rkvenc_debug_session_open(struct rkvenc_dev *rkvenc)
++{
++	int ret = 0;
++
++	mutex_lock(&rkvenc->pm_lock);
++	if (!rkvenc->debug_session) {
++		ret = power_ref(rkvenc);
++		if (!ret)
++			rkvenc->debug_session = true;
++	}
++	mutex_unlock(&rkvenc->pm_lock);
++
++	return ret;
++}
++
++static void rkvenc_debug_session_close(struct rkvenc_dev *rkvenc)
++{
++	mutex_lock(&rkvenc->pm_lock);
++	if (rkvenc->debug_session) {
++		rkvenc->debug_session = false;
++		power_unref(rkvenc);
++	}
++	mutex_unlock(&rkvenc->pm_lock);
++}
++
++/* The resets of the core also reset the IOMMU banks next to it, and the
++ * IOMMU driver only enables translation when its own device is resumed:
++ * the device link does that before this device resumes, and before the probe
++ * function even runs. A core reset after that runs with translation off and
++ * writes frame data to the IOVAs as physical addresses, so the resets are
++ * only pulsed while the IOMMU is suspended. To get there every reference of
++ * this driver goes and comes back when the core is reset: a queue that
++ * starts streaming meanwhile waits for pm_lock. Suspending this device makes
++ * the supplier idle from a work item, hence the wait; nothing is started
++ * before rkvenc_iommu_translating() says so. A power-up of the domain
++ * resets the core as well, which is why the probe needs no reset. */
++int rkvenc_reset(struct rkvenc_dev *rkvenc)
++{
++	unsigned int i, users;
++	bool suspended;
++	int ret = 0;
++
++	mutex_lock(&rkvenc->pm_lock);
++	users = rkvenc->pm_users;
++	rkvenc->pm_users = 0;
++	for (i = 0; i < users; i++)
++		pm_runtime_put_sync_suspend(rkvenc->dev);
++
++	for (i = 0; i < 100 && !rkvenc_iommu_suspended(rkvenc); i++)
++		usleep_range(1000, 2000);
++
++	suspended = rkvenc_iommu_suspended(rkvenc);
++	if (suspended) {
++		rkvenc_action_reset(rkvenc);
++	} else {
++		dev_warn(rkvenc->dev, "the IOMMU stayed active, core not reset\n");
++	}
++
++	for (i = 0; i < users && !ret; i++)
++		ret = power_ref(rkvenc);
++	mutex_unlock(&rkvenc->pm_lock);
++
++	if (ret)
++		return ret;
++	if (!suspended)
++		return -EBUSY;
++
++	return rkvenc_iommu_translating(rkvenc) ? 0 : -EIO;
++}
++
++/* Starts one frame in register configuration mode, programmed by
++ * rkvenc_hw_setup(). The caller holds a reference on the power domain, from
++ * before the programming to the end of the frame. The frame of the video
++ * device is finished by the interrupt handler through
++ * rkvenc_dev::frame_done_cb; the bring-up interface passes no context and
++ * polls. */
++int rkvenc_start(struct rkvenc_dev *rkvenc, struct rkvenc_ctx *ctx)
++{
++	unsigned long flags;
++	int ret = 0;
++
++	/* Without translation the encoder would write to random memory. */
++	if (!rkvenc_iommu_translating(rkvenc))
++		return -EIO;
++
++	/* An interrupt condition left over from an earlier frame would end
++	 * this one at once. */
++	rkvenc_write(rkvenc, VEPU580_INT_CLEAR, VEPU580_INT_FRAME_DONE | VEPU580_INT_ERRORS);
++	if (rkvenc_read(rkvenc, VEPU580_INT_STATUS) &
++	    (VEPU580_INT_FRAME_DONE | VEPU580_INT_ERRORS))
++		return -EIO;
++	rkvenc_write(rkvenc, VEPU580_INT_MASK, 0);
++
++	spin_lock_irqsave(&rkvenc->lock, flags);
++	/* The context may have stopped streaming while the frame was prepared;
++	 * stop_streaming() then holds the same lock to find the frame. */
++	if (ctx && rkvenc_ctx_aborting(ctx)) {
++		ret = -ECANCELED;
++	} else if (rkvenc->ctx) {
++		ret = -EBUSY;
++	} else {
++		rkvenc->ctx = ctx;
++		rkvenc->irq_status = 0;
++		rkvenc->frame_done = false;
++	}
++	spin_unlock_irqrestore(&rkvenc->lock, flags);
++	if (ret)
++		return ret;
++
++	rkvenc_write(rkvenc, VEPU580_ENC_START,
++		     FIELD_PREP(VEPU580_ENC_START_CMD, VEPU580_ENC_START_CMD_REGISTER_MODE));
++
++	return 0;
++}
++
++#if IS_ENABLED(CONFIG_DEBUG_FS)
++
++static int rkvenc_debug_reg_show(struct seq_file *m, void *unused)
++{
++	struct rkvenc_dev *rkvenc = m->private;
++	int ret = rkvenc_debug_session_open(rkvenc);
++
++	if (ret)
++		return ret;
++
++	seq_printf(m, "0x%08x\n", rkvenc_read(rkvenc, rkvenc->debug_reg));
++
++	return 0;
++}
++
++/* The files of DEFINE_SHOW_STORE_ATTRIBUTE are opened with single_open(), so
++ * the data they were created with is in the seq_file. */
++static ssize_t rkvenc_debug_reg_write(struct file *file, const char __user *user_buf,
++				      size_t count, loff_t *ppos)
++{
++	struct seq_file *m = file->private_data;
++	struct rkvenc_dev *rkvenc = m->private;
++	char buf[32];
++	u32 reg, value;
++	bool write;
++	int ret;
++
++	if (count >= sizeof(buf))
++		return -EINVAL;
++	if (copy_from_user(buf, user_buf, count))
++		return -EFAULT;
++	buf[count] = '\0';
++
++	/* Frames are started through "start", which checks the IOMMU. */
++	write = sscanf(buf, "%i %i", &reg, &value) == 2;
++	if (!write && sscanf(buf, "%i", &reg) != 1)
++		return -EINVAL;
++	if (reg >= 0x6000 || (reg & 3) || (write && reg == VEPU580_ENC_START))
++		return -EINVAL;
++
++	ret = rkvenc_debug_session_open(rkvenc);
++	if (ret)
++		return ret;
++
++	if (write)
++		rkvenc_write(rkvenc, reg, value);
++	rkvenc->debug_reg = reg;
++
++	return count;
++}
++DEFINE_SHOW_STORE_ATTRIBUTE(rkvenc_debug_reg);
++
++static int rkvenc_debug_regs_show(struct seq_file *m, void *unused)
++{
++	struct rkvenc_dev *rkvenc = m->private;
++	static const u32 ranges[][2] = {
++		{ 0x0000, 0x0400 }, { 0x1000, 0x10e4 }, { 0x1700, 0x1940 },
++		{ 0x2000, 0x21e8 }, { 0x4000, 0x4040 },
++	};
++	unsigned int i;
++	int ret = rkvenc_debug_session_open(rkvenc);
++
++	if (ret)
++		return ret;
++
++	for (i = 0; i < ARRAY_SIZE(ranges); i++) {
++		u32 reg;
++
++		for (reg = ranges[i][0]; reg < ranges[i][1]; reg += 4) {
++			u32 value = rkvenc_read(rkvenc, reg);
++
++			if (value)
++				seq_printf(m, "%04x %08x\n", reg, value);
++		}
++	}
++
++	return 0;
++}
++DEFINE_SHOW_ATTRIBUTE(rkvenc_debug_regs);
++
++static int rkvenc_debug_int_show(struct seq_file *m, void *unused)
++{
++	struct rkvenc_dev *rkvenc = m->private;
++	u32 status;
++
++	spin_lock_irq(&rkvenc->lock);
++	status = rkvenc->irq_status;
++	rkvenc->irq_status = 0;
++	spin_unlock_irq(&rkvenc->lock);
++
++	seq_printf(m, "0x%08x\n", status);
++
++	return 0;
++}
++
++static ssize_t rkvenc_debug_int_write(struct file *file, const char __user *user_buf,
++				      size_t count, loff_t *ppos)
++{
++	struct seq_file *m = file->private_data;
++	struct rkvenc_dev *rkvenc = m->private;
++	u32 mask;
++	int ret;
++
++	if (kstrtou32_from_user(user_buf, count, 0, &mask))
++		return -EINVAL;
++
++	ret = rkvenc_debug_session_open(rkvenc);
++	if (ret)
++		return ret;
++
++	rkvenc_write(rkvenc, VEPU580_INT_MASK, mask);
++	rkvenc_write(rkvenc, VEPU580_INT_ENABLE, mask);
++
++	return count;
++}
++DEFINE_SHOW_STORE_ATTRIBUTE(rkvenc_debug_int);
++
++static ssize_t rkvenc_debug_start_write(struct file *file, const char __user *user_buf,
++					size_t count, loff_t *ppos)
++{
++	struct rkvenc_dev *rkvenc = file->private_data;
++	u32 command;
++	int ret;
++
++	if (kstrtou32_from_user(user_buf, count, 0, &command))
++		return -EINVAL;
++
++	ret = rkvenc_debug_session_open(rkvenc);
++	if (ret)
++		return ret;
++
++	return rkvenc_start(rkvenc, NULL) ?: count;
++}
++
++static ssize_t rkvenc_debug_wait_read(struct file *file, char __user *user_buf,
++				      size_t count, loff_t *ppos)
++{
++	struct rkvenc_dev *rkvenc = file->private_data;
++	char buf[16];
++	int len, ret;
++
++	/* The page fault interrupt only comes with the watchdog, close to 3 s
++	 * after a frame stalled. */
++	ret = wait_event_interruptible_timeout(rkvenc->wait, rkvenc->frame_done,
++					       msecs_to_jiffies(5000));
++	if (ret == 0)
++		return -ETIMEDOUT;
++	if (ret < 0)
++		return ret;
++
++	len = scnprintf(buf, sizeof(buf), "0x%08x\n", rkvenc->irq_status);
++
++	return simple_read_from_buffer(user_buf, count, ppos, buf, len);
++}
++
++static int rkvenc_debug_clocks_show(struct seq_file *m, void *unused)
++{
++	struct rkvenc_dev *rkvenc = m->private;
++	unsigned int i;
++
++	for (i = 0; i < ARRAY_SIZE(rkvenc->clocks); i++)
++		seq_printf(m, "%s %lu Hz\n", rkvenc->clocks[i].id,
++			   clk_get_rate(rkvenc->clocks[i].clk));
++
++	return 0;
++}
++DEFINE_SHOW_ATTRIBUTE(rkvenc_debug_clocks);
++
++/* Any write resets the core while the IOMMU is suspended. */
++static ssize_t rkvenc_debug_reset_write(struct file *file, const char __user *user_buf,
++					size_t count, loff_t *ppos)
++{
++	struct rkvenc_dev *rkvenc = file->private_data;
++	unsigned long flags;
++	int ret;
++
++	spin_lock_irqsave(&rkvenc->lock, flags);
++	ret = rkvenc->streaming ? -EBUSY : 0;
++	spin_unlock_irqrestore(&rkvenc->lock, flags);
++	if (ret)
++		return ret;
++
++	/* The session that "reset" opens stays until "release". */
++	ret = rkvenc_debug_session_open(rkvenc);
++	if (ret)
++		return ret;
++
++	ret = rkvenc_reset(rkvenc);
++
++	return ret ?: count;
++}
++
++/* Any write ends the session of the bring-up interface: the power domain
++ * goes off unless the video device streams. */
++static ssize_t rkvenc_debug_release_write(struct file *file, const char __user *user_buf,
++					   size_t count, loff_t *ppos)
++{
++	rkvenc_debug_session_close(file->private_data);
++
++	return count;
++}
++
++static int rkvenc_debug_mmu_show(struct seq_file *m, void *unused)
++{
++	struct rkvenc_dev *rkvenc = m->private;
++	unsigned int i;
++	int ret = rkvenc_debug_session_open(rkvenc);
++
++	if (ret)
++		return ret;
++
++	seq_printf(m, "translating %s\n", rkvenc_iommu_translating(rkvenc) ? "yes" : "no");
++	for (i = 0; i < rkvenc->num_mmu; i++) {
++		void __iomem *mmu = rkvenc->mmu[i];
++
++		seq_printf(m, "bank %u: status 0x%08x command 0x%08x dte 0x%08x int 0x%08x fault 0x%08x\n",
++			   i, readl(mmu + RKVENC_MMU_STATUS), readl(mmu + RKVENC_MMU_COMMAND),
++			   readl(mmu + RKVENC_MMU_DTE_ADDR), readl(mmu + RKVENC_MMU_INT_STATUS),
++			   readl(mmu + RKVENC_MMU_PAGE_FAULT_ADDR));
++	}
++
++	return 0;
++}
++DEFINE_SHOW_ATTRIBUTE(rkvenc_debug_mmu);
++
++static const struct file_operations rkvenc_debug_reset_fops = {
++	.owner = THIS_MODULE,
++	.open = simple_open,
++	.write = rkvenc_debug_reset_write,
++};
++
++static const struct file_operations rkvenc_debug_release_fops = {
++	.owner = THIS_MODULE,
++	.open = simple_open,
++	.write = rkvenc_debug_release_write,
++};
++
++static const struct file_operations rkvenc_debug_start_fops = {
++	.owner = THIS_MODULE,
++	.open = simple_open,
++	.write = rkvenc_debug_start_write,
++	.llseek = default_llseek,
++};
++
++static const struct file_operations rkvenc_debug_wait_fops = {
++	.owner = THIS_MODULE,
++	.open = simple_open,
++	.read = rkvenc_debug_wait_read,
++};
++
++static int rkvenc_debug_buffer_resize(struct rkvenc_dev *rkvenc,
++				      struct rkvenc_buffer *buf, size_t size)
++{
++	dma_addr_t dma;
++	void *vaddr;
++
++	if (size <= buf->size)
++		return 0;
++
++	size = PAGE_ALIGN(size);
++	vaddr = dmam_alloc_coherent(rkvenc->dev, size, &dma, GFP_KERNEL);
++	if (!vaddr)
++		return -ENOMEM;
++
++	if (buf->vaddr) {
++		memcpy(vaddr, buf->vaddr, buf->size);
++		dmam_free_coherent(rkvenc->dev, buf->size, buf->vaddr, buf->dma);
++	}
++
++	buf->vaddr = vaddr;
++	buf->dma = dma;
++	buf->size = size;
++
++	return 0;
++}
++
++static ssize_t rkvenc_debug_buffer_read(struct file *file, char __user *user_buf,
++					size_t count, loff_t *ppos)
++{
++	struct rkvenc_buffer *buf = &((struct rkvenc_debug_buffer *)file->private_data)->buf;
++
++	return simple_read_from_buffer(user_buf, count, ppos, buf->vaddr, buf->size);
++}
++
++static ssize_t rkvenc_debug_buffer_write(struct file *file, const char __user *user_buf,
++					 size_t count, loff_t *ppos)
++{
++	struct rkvenc_debug_buffer *debug = file->private_data;
++	struct rkvenc_dev *rkvenc = debug->rkvenc;
++	struct rkvenc_buffer *buf = &debug->buf;
++	size_t index = debug - rkvenc->debug_buffers;
++	size_t required;
++	int ret;
++
++	if (check_add_overflow((size_t)*ppos, count, &required))
++		return -EOVERFLOW;
++
++	/* Nothing needs more than one frame and its auxiliary buffers. */
++	if (required > SZ_64M)
++		return -ENOMEM;
++
++	ret = rkvenc_debug_buffer_resize(rkvenc, buf, required);
++	if (ret)
++		return ret;
++
++	dev_dbg(rkvenc->dev, "buffer %zu: %zu bytes at %pad\n", index, buf->size,
++		&buf->dma);
++
++	return simple_write_to_buffer(buf->vaddr, buf->size, ppos, user_buf, count);
++}
++
++static const struct file_operations rkvenc_debug_buffer_fops = {
++	.owner = THIS_MODULE,
++	.open = simple_open,
++	.read = rkvenc_debug_buffer_read,
++	.write = rkvenc_debug_buffer_write,
++	.llseek = default_llseek,
++};
++
++/* "<index> <size>" grows a buffer without writing to it, for the buffers
++ * only the encoder uses. */
++static ssize_t rkvenc_debug_alloc_write(struct file *file, const char __user *user_buf,
++					size_t count, loff_t *ppos)
++{
++	struct rkvenc_dev *rkvenc = file->private_data;
++	unsigned int index;
++	size_t size;
++	char buf[32];
++	int ret;
++
++	if (count >= sizeof(buf))
++		return -EINVAL;
++	if (copy_from_user(buf, user_buf, count))
++		return -EFAULT;
++	buf[count] = '\0';
++	if (sscanf(buf, "%u %zu", &index, &size) != 2 || index >= RKVENC_NUM_DEBUG_BUFFERS ||
++	    size > SZ_64M)
++		return -EINVAL;
++
++	ret = rkvenc_debug_buffer_resize(rkvenc, &rkvenc->debug_buffers[index].buf, size);
++
++	return ret ?: count;
++}
++
++static const struct file_operations rkvenc_debug_alloc_fops = {
++	.owner = THIS_MODULE,
++	.open = simple_open,
++	.write = rkvenc_debug_alloc_write,
++};
++
++static int rkvenc_debug_buffers_show(struct seq_file *m, void *unused)
++{
++	struct rkvenc_dev *rkvenc = m->private;
++	unsigned int i;
++
++	for (i = 0; i < RKVENC_NUM_DEBUG_BUFFERS; i++) {
++		struct rkvenc_buffer *buf = &rkvenc->debug_buffers[i].buf;
++
++		seq_printf(m, "buf%u %pad %zu\n", i, &buf->dma, buf->size);
++	}
++
++	return 0;
++}
++DEFINE_SHOW_ATTRIBUTE(rkvenc_debug_buffers);
++
++void rkvenc_debugfs_init(struct rkvenc_dev *rkvenc)
++{
++	struct dentry *dir;
++	unsigned int i;
++	char name[16];
++
++	dir = debugfs_create_dir(dev_name(rkvenc->dev), NULL);
++	if (IS_ERR(dir))
++		return;
++
++	rkvenc->debugfs = dir;
++	debugfs_create_file("reg", 0600, dir, rkvenc, &rkvenc_debug_reg_fops);
++	debugfs_create_file("buffers", 0400, dir, rkvenc, &rkvenc_debug_buffers_fops);
++	debugfs_create_file("alloc", 0200, dir, rkvenc, &rkvenc_debug_alloc_fops);
++	debugfs_create_file("regs", 0400, dir, rkvenc, &rkvenc_debug_regs_fops);
++	debugfs_create_file("int", 0600, dir, rkvenc, &rkvenc_debug_int_fops);
++	debugfs_create_file("start", 0200, dir, rkvenc, &rkvenc_debug_start_fops);
++	debugfs_create_file("reset", 0200, dir, rkvenc, &rkvenc_debug_reset_fops);
++	debugfs_create_file("release", 0200, dir, rkvenc, &rkvenc_debug_release_fops);
++	debugfs_create_file("mmu", 0400, dir, rkvenc, &rkvenc_debug_mmu_fops);
++	debugfs_create_file("clocks", 0400, dir, rkvenc, &rkvenc_debug_clocks_fops);
++	debugfs_create_file("wait", 0400, dir, rkvenc, &rkvenc_debug_wait_fops);
++
++	for (i = 0; i < RKVENC_NUM_DEBUG_BUFFERS; i++) {
++		snprintf(name, sizeof(name), "buf%u", i);
++		rkvenc->debug_buffers[i].rkvenc = rkvenc;
++		debugfs_create_file(name, 0600, dir, &rkvenc->debug_buffers[i],
++				    &rkvenc_debug_buffer_fops);
++	}
++}
++
++void rkvenc_debugfs_exit(struct rkvenc_dev *rkvenc)
++{
++	debugfs_remove_recursive(rkvenc->debugfs);
++}
++
++#endif /* CONFIG_DEBUG_FS */
++
++static int rkvenc_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct rkvenc_dev *rkvenc;
++	u32 version;
++	int ret;
++
++	rkvenc = devm_kzalloc(dev, sizeof(*rkvenc), GFP_KERNEL);
++	if (!rkvenc)
++		return -ENOMEM;
++
++	rkvenc->dev = dev;
++	platform_set_drvdata(pdev, rkvenc);
++	spin_lock_init(&rkvenc->lock);
++	mutex_init(&rkvenc->pm_lock);
++	init_waitqueue_head(&rkvenc->wait);
++
++	rkvenc->regs = devm_platform_ioremap_resource(pdev, 0);
++	if (IS_ERR(rkvenc->regs))
++		return PTR_ERR(rkvenc->regs);
++
++	/* The address registers of the core are 32 bits wide: every buffer it
++	 * addresses has to be mapped below 4G. */
++	ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(32));
++	if (ret)
++		return ret;
++
++	memcpy(rkvenc->clocks, rkvenc_clocks, sizeof(rkvenc_clocks));
++	ret = devm_clk_bulk_get(dev, ARRAY_SIZE(rkvenc->clocks), rkvenc->clocks);
++	if (ret)
++		return dev_err_probe(dev, ret, "failed to get clocks\n");
++
++	memcpy(rkvenc->resets, rkvenc_resets, sizeof(rkvenc_resets));
++	ret = devm_reset_control_bulk_get_exclusive(dev, ARRAY_SIZE(rkvenc->resets),
++						    rkvenc->resets);
++	if (ret)
++		return dev_err_probe(dev, ret, "failed to get resets\n");
++
++	rkvenc->irq = platform_get_irq(pdev, 0);
++	if (rkvenc->irq < 0)
++		return rkvenc->irq;
++
++	ret = devm_request_irq(dev, rkvenc->irq, rkvenc_irq_handler, 0,
++			       dev_name(dev), rkvenc);
++	if (ret)
++		return dev_err_probe(dev, ret, "failed to request irq\n");
++
++	if (!device_iommu_mapped(dev))
++		dev_warn(dev, "no IOMMU, the encoder addresses buffers directly\n");
++
++	ret = rkvenc_iommu_map_banks(rkvenc);
++	if (ret)
++		return ret;
++
++	/* No reset here: a power-up of the domain (the first resume of this
++	 * device) leaves the core in its reset state, and the driver core
++	 * resumes the IOMMU before the probe function runs, so a reset pulse
++	 * would only wipe the translation it just enabled (see
++	 * rkvenc_reset()). */
++	pm_runtime_enable(dev);
++	ret = pm_runtime_resume_and_get(dev);
++	if (ret)
++		goto err_pm_runtime;
++
++	if (!rkvenc_iommu_translating(rkvenc))
++		dev_warn(dev, "the IOMMU is not translating\n");
++
++	version = rkvenc_read(rkvenc, VEPU580_VERSION);
++	dev_info(dev, "VEPU%x.%x, H.264 %s, HEVC %s, B frames %s, iommu %s\n",
++		 u32_get_bits(version, VEPU580_VERSION_ID),
++		 u32_get_bits(version, VEPU580_VERSION_SUBVER),
++		 version & VEPU580_VERSION_H264_CAP ? "yes" : "no",
++		 version & VEPU580_VERSION_HEVC_CAP ? "yes" : "no",
++		 version & VEPU580_VERSION_BFRAME_CAP ? "yes" : "no",
++		 device_iommu_mapped(dev) ? "yes" : "no");
++
++	rkvenc_debugfs_init(rkvenc);
++
++	ret = rkvenc_video_init(rkvenc);
++	if (ret)
++		goto err_pm_runtime;
++
++	/* Idle: the power domain comes back with a queue that streams or a
++	 * session of the bring-up interface. */
++	pm_runtime_put_sync_suspend(dev);
++
++	return 0;
++
++err_pm_runtime:
++	pm_runtime_put_noidle(dev);
++	pm_runtime_disable(dev);
++	return ret;
++}
++
++static void rkvenc_remove(struct platform_device *pdev)
++{
++	struct rkvenc_dev *rkvenc = platform_get_drvdata(pdev);
++	unsigned int i;
++
++	rkvenc_video_exit(rkvenc);
++	rkvenc_debugfs_exit(rkvenc);
++	rkvenc_debug_session_close(rkvenc);
++
++	/* Queues of the video device that still stream keep the domain on
++	 * no longer than the driver. */
++	mutex_lock(&rkvenc->pm_lock);
++	for (i = rkvenc->pm_users; i; i--)
++		pm_runtime_put_sync_suspend(&pdev->dev);
++	rkvenc->pm_users = 0;
++	mutex_unlock(&rkvenc->pm_lock);
++	pm_runtime_disable(&pdev->dev);
++	if (rkvenc->iommu_dev)
++		put_device(rkvenc->iommu_dev);
++}
++
++static const struct of_device_id rkvenc_of_match[] = {
++	{ .compatible = "rockchip,rk3588-rkvenc" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, rkvenc_of_match);
++
++static struct platform_driver rkvenc_driver = {
++	.probe = rkvenc_probe,
++	.remove = rkvenc_remove,
++	.driver = {
++		.name = "rockchip-rkvenc",
++		.of_match_table = rkvenc_of_match,
++		.pm = &rkvenc_pm_ops,
++	},
++};
++module_platform_driver(rkvenc_driver);
++
++MODULE_AUTHOR("The LineageOS Project");
++MODULE_DESCRIPTION("Rockchip RK3588 H.264/H.265 video encoder (VEPU580) driver");
++MODULE_LICENSE("GPL");
++++ b/drivers/media/platform/rockchip/rkvenc/rkvenc_hw.c
+@@ -0,0 +1,149 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Frame programming of the Rockchip RK3588 video encoder (VEPU580)
++ *
++ * Copyright (C) 2026 The LineageOS Project
++ *
++ * What every codec needs for a frame: the control registers, the buffers,
++ * the source picture. The slice syntax and the tuning of the mode decision
++ * belong to the codec (rkvenc_h264.c, rkvenc_hevc.c).
++ */
++
++#include <linux/align.h>
++#include <linux/bitfield.h>
++#include <linux/bits.h>
++#include <linux/kernel.h>
++#include <linux/types.h>
++
++#include "rkvenc.h"
++#include "rkvenc_h264.h"
++#include "rkvenc_hevc.h"
++
++/* The coarse motion estimation reads the down-sampled reference through a
++ * window in an internal RAM of 2464 units. The width of the window, in
++ * units of 64 pixels, covers the horizontal search range and is clipped to
++ * the picture; its height, in units of 4 pixels, is grown until the window
++ * no longer fits in the RAM. pic_w64 is the picture width in coding tree
++ * blocks; cme_h and cme_v the search range in blocks of 16 pixels; l2_map
++ * the mapping of the second level cache (ME_CACHE, the TRM recommends 1 up
++ * to a width of 3072 pixels and 3 above). */
++void rkvenc_me_cache(struct rkvenc_dev *rkvenc, unsigned int pic_w64,
++		     unsigned int cme_h, unsigned int cme_v, unsigned int l2_map)
++{
++	unsigned int search_w = cme_h * 4;	/* in units of 4 pixels */
++	unsigned int search_h = cme_v * 4;
++	unsigned int linebuf_w, window_w, window_h, rows, rama_h, rama_max, rem;
++	/* No global motion vector: the search stays inside the picture. */
++	int start = -(int)(search_w + 15) / 16;
++	int end = (int)pic_w64 - 1 + (int)(search_w + 15) / 16;
++
++	start = clamp(start, 0, (int)pic_w64 - 1);
++	end = min(end, (int)pic_w64 - 1);
++	linebuf_w = end - start + 1;
++
++	/* RAM units the search band needs: a row of the reference strip takes
++	 * linebuf_w * 4, the band rows * 4 * window_w. */
++	rem = search_w % 16;
++	window_w = (rem ? 16 - rem : 0) + search_w * 2;
++	window_w = (window_w + 15) / 16 + 1;
++	rem = search_h % 4;
++	window_h = (rem ? 4 - rem : 0) + search_h * 2;
++	window_h = (window_h + 3) / 4 + 1;
++	window_w = min(window_w, linebuf_w);
++
++	rama_h = 1;
++	rows = window_h;
++	while (rama_h < window_h &&
++	       2464 > (rama_h - 1) * linebuf_w * 4 + rows * 4 * window_w) {
++		rama_h++;
++		rows = rows > 2 ? rows - 1 : 1;
++	}
++	if (window_h == 1)
++		rama_h++;
++	if (2464 < (rama_h - 1) * linebuf_w * 4 + rows * 4 * window_w)
++		rama_h--;
++	rama_max = (rama_h - 1) * linebuf_w + window_w;
++
++	rkvenc_write(rkvenc, VEPU580_ME_CACHE,
++		     FIELD_PREP(VEPU580_ME_CACHE_CME_LINEBUF_W, linebuf_w) |
++		     FIELD_PREP(VEPU580_ME_CACHE_L2_MAP, l2_map) |
++		     FIELD_PREP(VEPU580_ME_CACHE_CME_RAMA_H, rama_h) |
++		     FIELD_PREP(VEPU580_ME_CACHE_CME_RAMA_MAX, rama_max));
++}
++
++void rkvenc_hw_setup(struct rkvenc_dev *rkvenc, const struct rkvenc_frame *frame)
++{
++	/* H.264 pads the picture to macroblocks, H.265 to its smallest coding
++	 * block of 8 pixels. */
++	unsigned int align = frame->codec == RKVENC_HEVC ? 8 : 16;
++	unsigned int aligned_w = ALIGN(frame->width, align);
++	unsigned int aligned_h = ALIGN(frame->height, align);
++
++	/* Control: the core clocked, the frame and the error interrupts, the
++	 * bit stream written byte by byte (swap 7 on its write channel), a
++	 * watchdog on loading the source. */
++	rkvenc_write(rkvenc, VEPU580_FUNC_ENABLE,
++		     VEPU580_FUNC_ENABLE_CLOCK | VEPU580_FUNC_ENABLE_HW_RESET |
++		     VEPU580_FUNC_ENABLE_ENC_DONE_TMVP);
++	rkvenc_write(rkvenc, VEPU580_INT_ENABLE, VEPU580_INT_FRAME_DONE | VEPU580_INT_ERRORS);
++	rkvenc_write(rkvenc, VEPU580_BUS_ENDIAN,
++		     FIELD_PREP(VEPU580_DBUS_ENDIAN_BITSTREAM, 7));
++	rkvenc_write(rkvenc, VEPU580_BUS_CFG, VEPU580_DBUS_CFG_DOWN_SAMPLE_OUTSTANDING);
++	rkvenc_write(rkvenc, VEPU580_WATCHDOG, 0x1fffff);
++
++	/* Buffers. Every address register holds the address itself, with its
++	 * low bits reserved (reconstruction 4K, down-sampled 1K, bit stream top
++	 * and bottom 128 bytes); the bit stream start address is exact. The
++	 * reference is not read by an intra frame: rkvenc_video.c leaves its
++	 * addresses zero, which the encoder does not touch then. */
++	rkvenc_write(rkvenc, VEPU580_SRC_ADDR0, frame->src[0]);
++	rkvenc_write(rkvenc, VEPU580_SRC_ADDR1, frame->src[1]);
++	rkvenc_write(rkvenc, VEPU580_SRC_ADDR2, frame->src[2]);
++	rkvenc_write(rkvenc, VEPU580_REC_WRITE_ADDR_HEADER, frame->rec[0].header);
++	rkvenc_write(rkvenc, VEPU580_REC_WRITE_ADDR_BODY, frame->rec[0].body);
++	rkvenc_write(rkvenc, VEPU580_DOWNSAMPLED_WRITE_ADDR, frame->dsp[0]);
++	rkvenc_write(rkvenc, VEPU580_REC_READ_ADDR_HEADER, frame->rec[1].header);
++	rkvenc_write(rkvenc, VEPU580_REC_READ_ADDR_BODY, frame->rec[1].body);
++	rkvenc_write(rkvenc, VEPU580_DOWNSAMPLED_READ_ADDR, frame->dsp[1]);
++	/* The bit stream buffer: top (not included), bottom, read, and the
++	 * write start, which has to come last. */
++	rkvenc_write(rkvenc, VEPU580_STREAM_TOP_ADDR,
++		     frame->stream + frame->stream_size - 128);
++	rkvenc_write(rkvenc, VEPU580_STREAM_BOTTOM_ADDR, frame->stream);
++	rkvenc_write(rkvenc, VEPU580_STREAM_READ_ADDR, frame->stream);
++	rkvenc_write(rkvenc, VEPU580_STREAM_WRITE_ADDR, frame->stream + frame->header_len);
++
++	/* The frame is a reference frame, its NAL units get Annex B start
++	 * codes, and the source is padded to the blocks of its codec. */
++	rkvenc_write(rkvenc, VEPU580_COMMON_CFG,
++		     (frame->codec == RKVENC_HEVC ? VEPU580_COMMON_CFG_STANDARD_HEVC : 0) |
++		     FIELD_PREP(VEPU580_COMMON_CFG_FRAME_QP, frame->qp) |
++		     VEPU580_COMMON_CFG_CURR_FRAME_REFERENCED |
++		     VEPU580_COMMON_CFG_STREAM_START_CODE_PREFIX);
++	rkvenc_write(rkvenc, VEPU580_RESOLUTION,
++		     FIELD_PREP(VEPU580_RESOLUTION_WIDTH_G8_MINUS1, aligned_w / 8 - 1) |
++		     FIELD_PREP(VEPU580_RESOLUTION_HEIGHT_G8_MINUS1, aligned_h / 8 - 1));
++	rkvenc_write(rkvenc, VEPU580_SRC_EXTENSION,
++		     FIELD_PREP(VEPU580_SRC_WIDTH_FILL, aligned_w - frame->width) |
++		     FIELD_PREP(VEPU580_SRC_HEIGHT_FILL, aligned_h - frame->height));
++	/* The source is read as it is: no rotation, no mirroring, no AFBC. */
++	rkvenc_write(rkvenc, VEPU580_SRC_PROCESS,
++		     frame->codec == RKVENC_HEVC ? VEPU580_SRC_PROCESS_TEXTURE_ANALYSIS : 0);
++	rkvenc_write(rkvenc, VEPU580_SRC_FORMAT, frame->src_format);
++	rkvenc_write(rkvenc, VEPU580_SRC_STRIDE0, frame->stride[0]);
++	rkvenc_write(rkvenc, VEPU580_SRC_STRIDE1, frame->stride[1]);
++	rkvenc_write(rkvenc, VEPU580_SRC_CSC_WEIGHT_Y, frame->csc[0]);
++	rkvenc_write(rkvenc, VEPU580_SRC_CSC_WEIGHT_U, frame->csc[1]);
++	rkvenc_write(rkvenc, VEPU580_SRC_CSC_WEIGHT_V, frame->csc[2]);
++	rkvenc_write(rkvenc, VEPU580_SRC_CSC_OFFSET, frame->csc[3]);
++
++	if (frame->codec == RKVENC_HEVC)
++		rkvenc_hevc_setup(rkvenc, frame);
++	else
++		rkvenc_h264_setup(rkvenc, frame);
++}
++
++void rkvenc_hw_result(struct rkvenc_dev *rkvenc, struct rkvenc_frame_result *result)
++{
++	result->stream_len = rkvenc_read(rkvenc, VEPU580_STATUS_STREAM_LENGTH);
++}
++++ b/drivers/media/platform/rockchip/rkvenc/rkvenc_bits.h
+@@ -0,0 +1,78 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * Bit writer of the Rockchip RK3588 video encoder (VEPU580)
++ *
++ * Copyright (C) 2026 The LineageOS Project
++ *
++ * The core writes the slices of a stream itself; the parameter sets that
++ * describe them are written in software with this writer.
++ */
++
++#ifndef __RKVENC_BITS_H__
++#define __RKVENC_BITS_H__
++
++#include <linux/bitops.h>
++#include <linux/types.h>
++
++struct bits {
++	u8 *buf;
++	unsigned int pos;	/* bit position */
++};
++
++static inline void put_bits(struct bits *b, u32 value, unsigned int count)
++{
++	unsigned int i;
++
++	for (i = 0; i < count; i++, b->pos++) {
++		if (!(b->pos % 8))
++			b->buf[b->pos / 8] = 0;
++		b->buf[b->pos / 8] |= ((value >> (count - 1 - i)) & 1) << (7 - b->pos % 8);
++	}
++}
++
++static inline void put_ue(struct bits *b, u32 value)	/* Exp-Golomb, unsigned */
++{
++	unsigned int len = fls(value + 1);
++
++	put_bits(b, 0, len - 1);
++	put_bits(b, value + 1, len);
++}
++
++static inline void put_se(struct bits *b, int value)	/* Exp-Golomb, signed */
++{
++	put_ue(b, value > 0 ? 2 * value - 1 : -2 * value);
++}
++
++/* Ends the RBSP with its stop bit and writes the NAL unit to buf: the
++ * start code, the header bytes, and the RBSP with emulation prevention
++ * bytes. Returns the number of bytes written. */
++static inline size_t put_nal(struct bits *b, const u8 *header,
++			     unsigned int header_len, u8 *buf)
++{
++	unsigned int bytes, i, zeros = 0;
++	size_t n = 0;
++
++	put_bits(b, 1, 1);
++	while (b->pos % 8)
++		put_bits(b, 0, 1);
++	bytes = b->pos / 8;
++
++	buf[n++] = 0;
++	buf[n++] = 0;
++	buf[n++] = 0;
++	buf[n++] = 1;
++	for (i = 0; i < header_len; i++)
++		buf[n++] = header[i];
++	for (i = 0; i < bytes; i++) {
++		if (zeros == 2 && b->buf[i] <= 3) {
++			buf[n++] = 3;
++			zeros = 0;
++		}
++		buf[n++] = b->buf[i];
++		zeros = b->buf[i] ? 0 : zeros + 1;
++	}
++
++	return n;
++}
++
++#endif /* __RKVENC_BITS_H__ */
++++ b/drivers/media/platform/rockchip/rkvenc/rkvenc_h264.c
+@@ -0,0 +1,326 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * H.264 of the Rockchip RK3588 video encoder (VEPU580)
++ *
++ * Copyright (C) 2026 The LineageOS Project
++ *
++ * The core writes the slice NAL units of Baseline profile streams itself.
++ * The SPS and the PPS that describe them are written here with a bit
++ * writer, and the registers that tell the core what to put into its slices
++ * are programmed here as well, together with the tuning of its mode
++ * decision.
++ */
++
++#include <linux/align.h>
++#include <linux/bitfield.h>
++#include <linux/bits.h>
++#include <linux/kernel.h>
++#include <linux/types.h>
++
++#include "rkvenc.h"
++#include "rkvenc_bits.h"
++#include "rkvenc_h264.h"
++
++/* ---- sequence and picture parameter sets ---- */
++
++/* The levels in the order of what they admit, with their limits on the
++ * frame size in macroblocks, the macroblocks a second and, for Baseline and
++ * Main, the bit rate in kbit/s (table A-2). Level 1b has its own number. */
++static const struct {
++	u8 level;
++	u32 max_fs;
++	u32 max_mbps;
++	u32 max_kbps;
++} h264_levels[] = {
++	{ 10,    99,   1485,     64 },	/* 1.0 */
++	{  9,    99,   1485,    128 },	/* 1b */
++	{ 11,   396,   3000,    192 },	/* 1.1 */
++	{ 12,   396,   6000,    384 },
++	{ 13,   396,  11880,    768 },
++	{ 20,   396,  11880,   2000 },
++	{ 21,   792,  19800,   4000 },
++	{ 22,  1620,  20250,   4000 },
++	{ 30,  1620,  40500,  10000 },
++	{ 31,  3600, 108000,  14000 },
++	{ 32,  5120, 216000,  20000 },
++	{ 40,  8192, 245760,  20000 },
++	{ 41,  8192, 245760,  50000 },
++	{ 42,  8192, 522240,  50000 },
++	{ 50, 22080, 589824, 135000 },
++	{ 51, 36864, 983040, 240000 },
++	{ 52, 36864, 2073600, 240000 },
++	{ 60, 139264, 4177920, 240000 },
++	{ 61, 139264, 8355840, 480000 },
++	{ 62, 139264, 16711680, 800000 },
++};
++
++static unsigned int h264_level(unsigned int mbs, const struct rkvenc_h264_limits *limits)
++{
++	unsigned int i;
++
++	for (i = 0; i < ARRAY_SIZE(h264_levels) - 1; i++) {
++		if (mbs <= h264_levels[i].max_fs && limits->mbps <= h264_levels[i].max_mbps &&
++		    limits->kbps <= h264_levels[i].max_kbps &&
++		    h264_levels[i].level >= limits->min_level)
++			break;
++	}
++
++	return h264_levels[i].level;
++}
++
++size_t rkvenc_h264_headers(unsigned int width, unsigned int height,
++			   const struct rkvenc_h264_limits *limits, u8 *buf)
++{
++	unsigned int aligned_w = ALIGN(width, 16), aligned_h = ALIGN(height, 16);
++	u8 rbsp[64], sps = 0x67, pps = 0x68;
++	struct bits b = { rbsp };
++	size_t n = 0;
++
++	/* SPS: Constrained Baseline, with the counts the slice registers
++	 * below are programmed for. */
++	put_bits(&b, 66, 8);			/* profile_idc: Baseline */
++	put_bits(&b, 0xc0, 8);			/* constraint_set0/1_flag */
++	put_bits(&b, h264_level(aligned_w / 16 * (aligned_h / 16), limits), 8);
++	put_ue(&b, 0);				/* seq_parameter_set_id */
++	put_ue(&b, RKVENC_H264_FRAME_NUM_BITS - 4);	/* log2_max_frame_num_minus4 */
++	put_ue(&b, 0);				/* pic_order_cnt_type */
++	put_ue(&b, RKVENC_H264_POC_LSB_BITS - 4);	/* log2_max_pic_order_cnt_lsb_minus4 */
++	put_ue(&b, 1);				/* max_num_ref_frames */
++	put_bits(&b, 0, 1);			/* gaps_in_frame_num_value_allowed_flag */
++	put_ue(&b, aligned_w / 16 - 1);
++	put_ue(&b, aligned_h / 16 - 1);
++	put_bits(&b, 1, 1);			/* frame_mbs_only_flag */
++	put_bits(&b, 1, 1);			/* direct_8x8_inference_flag */
++	/* The core pads the picture to macroblocks; the padding, on the right
++	 * and at the bottom, is cropped in units of two samples (4:2:0,
++	 * progressive). */
++	if (aligned_w != width || aligned_h != height) {
++		put_bits(&b, 1, 1);		/* frame_cropping_flag */
++		put_ue(&b, 0);			/* frame_crop_left_offset */
++		put_ue(&b, (aligned_w - width) / 2);	/* frame_crop_right_offset */
++		put_ue(&b, 0);			/* frame_crop_top_offset */
++		put_ue(&b, (aligned_h - height) / 2);	/* frame_crop_bottom_offset */
++	} else {
++		put_bits(&b, 0, 1);		/* frame_cropping_flag */
++	}
++	put_bits(&b, 0, 1);			/* vui_parameters_present_flag */
++	n += put_nal(&b, &sps, 1, buf);
++
++	/* PPS: CAVLC, one reference, the deblocking filter controlled in the
++	 * slice header. */
++	b.pos = 0;
++	put_ue(&b, 0);				/* pic_parameter_set_id */
++	put_ue(&b, 0);				/* seq_parameter_set_id */
++	put_bits(&b, 0, 1);			/* entropy_coding_mode_flag */
++	put_bits(&b, 0, 1);			/* bottom_field_pic_order_in_frame_present_flag */
++	put_ue(&b, 0);				/* num_slice_groups_minus1 */
++	put_ue(&b, 0);				/* num_ref_idx_l0_default_active_minus1 */
++	put_ue(&b, 0);				/* num_ref_idx_l1_default_active_minus1 */
++	put_bits(&b, 0, 3);			/* weighted_pred_flag, weighted_bipred_idc */
++	put_ue(&b, RKVENC_H264_PPS_INIT_QP - 26);	/* pic_init_qp_minus26 */
++	put_ue(&b, 0);				/* pic_init_qs_minus26 */
++	put_ue(&b, 0);				/* chroma_qp_index_offset */
++	put_bits(&b, 1, 1);			/* deblocking_filter_control_present_flag */
++	put_bits(&b, 0, 2);			/* constrained_intra_pred_flag, redundant_pic_cnt_present_flag */
++	n += put_nal(&b, &pps, 1, buf + n);
++
++	return n;
++}
++
++/* ---- motion estimation ---- */
++
++/* Motion estimation ranges, in units of 16 pixels: the coarse search covers
++ * at most 44 x 28 blocks (level limits) and is clipped to the picture, the
++ * refined search 7 and the fine search 5. */
++static void me_ranges(struct rkvenc_dev *rkvenc, unsigned int mb_width,
++		       unsigned int mb_height, bool intra)
++{
++	unsigned int blk_w = 44, blk_h = 28, cme_h, cme_v;
++
++	/* Narrow pictures: half the width in blocks, rounded down. */
++	if (blk_w / 4 * 2 > (mb_width * 2 + 1) / 2)
++		blk_w = (mb_width * 2 + 1) / 2 / 2 * 4;
++	/* Short pictures: a quarter of the height, in 64 pixel rows. */
++	if (blk_h / 4 > ALIGN(mb_height * 16, 64) / 128 * 4)
++		blk_h = ALIGN(mb_height * 16, 64) / 128 * 16;
++	cme_h = blk_w / 4;
++	cme_v = blk_h / 4;
++
++	rkvenc_write(rkvenc, VEPU580_ME_RANGE,
++		     FIELD_PREP(VEPU580_ME_RANGE_CME_H, cme_h) |
++		     FIELD_PREP(VEPU580_ME_RANGE_CME_V, cme_v) |
++		     FIELD_PREP(VEPU580_ME_RANGE_RME_H, 7) |
++		     FIELD_PREP(VEPU580_ME_RANGE_RME_V, 5));
++	/* The predicted motion vector comes from the nearest candidates; an
++	 * intra frame does not search. The level (above 2) admits vertical
++	 * motion vectors in [-128, 127]. */
++	rkvenc_write(rkvenc, VEPU580_ME_CFG,
++		     FIELD_PREP(VEPU580_ME_CFG_PMV_MIN_DIST_H, intra ? 0 : 5) |
++		     FIELD_PREP(VEPU580_ME_CFG_PMV_MIN_DIST_V, intra ? 0 : 5) |
++		     FIELD_PREP(VEPU580_ME_CFG_H264_MV_LEVEL_LIMIT, 2) |
++		     FIELD_PREP(VEPU580_ME_CFG_PMV_NUM, 2));
++	rkvenc_me_cache(rkvenc, ALIGN(mb_width * 16, 64) / 64, cme_h, cme_v, 1);
++}
++
++/* ---- tuning of the mode decision ---- */
++
++/* The weights of the rate distortion optimisation: the H.264 lambda
++ * 0.9 * 2^((qp - 12) / 3) in 1/256, for every QP. */
++static const u32 rdo_weight[52] = {
++	14, 18, 22, 28,
++	36, 45, 57, 72,
++	91, 115, 145, 182,
++	230, 290, 365, 460,
++	580, 731, 921, 1161,
++	1462, 1843, 2322, 2925,
++	3686, 4644, 5851, 7372,
++	9289, 11703, 14745, 18578,
++	23407, 29491, 37156, 46814,
++	58982, 74313, 93628, 117964,
++	148626, 187257, 235929, 297252,
++	374514, 471859, 594505, 749029,
++	943718, 1189010, 1498059, 1887436,
++};
++
++/* Chroma weights, 18 bit values packed into 27 bit words: an I slice uses
++ * words 0..23, a P slice words 4..27 (the core indexes from the offset). */
++static const u32 chroma_weight[30] = {
++	0x0a000010, 0x00064000, 0x14000020, 0x000c8000,
++	0x28000040, 0x00194000, 0x50800080, 0x0032c000,
++	0xa1000100, 0x00658000, 0x42800200, 0x00cb0001,
++	0x85000400, 0x01964002, 0x0a000800, 0x032c8005,
++	0x14001000, 0x0659400a, 0x28802000, 0x0cb2c014,
++	0x51004000, 0x1965c028, 0xa2808000, 0x32cbc050,
++	0x4500ffff, 0x659780a1, 0x8a81fffe, 0xcc000142,
++	0xff83ffff, 0x000001ff,
++};
++
++/* The thresholds and weights with which the core decides between intra,
++ * inter and skip for every macroblock. These are the default values of
++ * the vendor HAL (mpp, hal/rkenc/h264e/hal_h264e_vepu580.c, functions
++ * setup_vepu580_l2, setup_vepu580_rdo_cfg and setup_vepu580_rdo_pred), the
++ * starting point of this driver.
++ *
++ * With the hardware defaults every macroblock of a P slice is intra. The
++ * vendor's adaptive P skip (bit 0 of 0x2000) skips every macroblock,
++ * whatever its error, in this configuration, so it stays off: the ordinary
++ * skip decision works without it. Without the chroma weights the inter
++ * macroblocks code no chroma. */
++static void tuning(struct rkvenc_dev *rkvenc, bool intra)
++{
++	/* 0x1700: cost thresholds of 4, 8, 32 and 16 pixel blocks (luma and
++	 * chroma), 0x171c: cost weights, 0x1728: chroma cost weights */
++	static const u32 intra_cost[] = {
++		0x00040001, 0x00240009, 0x00040001, 0x00240009,
++		0x00040001, 0x00240009, 0x00000000,
++		0x30283c30, 0x30283c30, 0x30283c30, 0x201c2a24,
++	};
++	/* 0x1740: thresholds, 0x1750: weights of 16, 8 and 4 pixel blocks */
++	static const u32 atr[][5] = {
++		{ 0x00040001, 0x002d0024, 0x00101010, 0x00141516, 0x00101214 },
++		{ 0x00100004, 0x002d0051, 0x00101419, 0x00121419, 0x00101419 },
++	};
++	/* Coarse, refined and fine motion estimation: 0x1760 selects the SAD
++	 * mode and takes three predicted motion vectors into the coarse search */
++	static const u32 cime[] = {
++		0x00000306, 0x08014020, 0x00080004, 0x00180018,
++		0x08030032, 0x08008004, 0x00000002, 0x00010000,
++	};
++	/* 0x20cc: SAD thresholds, 0x20d4: variance thresholds, 0x20e4:
++	 * weights of the intra decision */
++	static const u32 rdo_intra[] = {
++		0x002c001c, 0x00000048,
++		0x00400019, 0x00400019, 0x00640046, 0x00640046,
++		0x00151618, 0x00141516, 0x00121314, 0x00101010,
++	};
++	unsigned int i;
++
++	for (i = 0; i < ARRAY_SIZE(intra_cost); i++)
++		rkvenc_write(rkvenc, VEPU580_INTRA_COST + i * 4, intra_cost[i]);
++	for (i = 0; i < ARRAY_SIZE(atr[0]); i++)
++		rkvenc_write(rkvenc, VEPU580_ATR + (i < 2 ? i * 4 : 0x10 + (i - 2) * 4),
++			     atr[!intra][i]);
++	for (i = 0; i < ARRAY_SIZE(cime); i++)
++		rkvenc_write(rkvenc, VEPU580_CIME_CFG + i * 4, cime[i]);
++
++	rkvenc_write(rkvenc, VEPU580_KLUT_OFFSET,
++		     FIELD_PREP(VEPU580_KLUT_CHROMA_OFFSET, intra ? 0 : 3));
++	for (i = 0; i < 24; i++)
++		rkvenc_write(rkvenc, VEPU580_KLUT_WEIGHT + i * 4, chroma_weight[i + (intra ? 0 : 4)]);
++
++	rkvenc_write(rkvenc, VEPU580_RDO_SUBJECTIVE, 0);
++	for (i = 0; i < ARRAY_SIZE(rdo_intra); i++)
++		rkvenc_write(rkvenc, VEPU580_RDO_INTRA + i * 4, rdo_intra[i]);
++	for (i = 0; i < ARRAY_SIZE(rdo_weight); i++)
++		rkvenc_write(rkvenc, VEPU580_RDO_WEIGHT_QP(i), rdo_weight[i]);
++}
++
++/* ---- frame ---- */
++
++void rkvenc_h264_setup(struct rkvenc_dev *rkvenc, const struct rkvenc_frame *frame)
++{
++	unsigned int mb_width = ALIGN(frame->width, 16) / 16;
++	unsigned int mb_height = ALIGN(frame->height, 16) / 16;
++	u32 areas = frame->qp | frame->qp << 6 | frame->qp << 12 | frame->qp << 18 |
++		    frame->qp << 24;
++
++	/* Slice syntax. An IDR (I) or a non-IDR (P) slice, every frame a
++	 * reference frame (nal_ref_idc 3). An IDR carries idr_pic_id 0, a P
++	 * frame a picture order count that steps by two (idr_pic_id "absent"
++	 * is all ones); reference marking is the sliding window. Deblocking
++	 * is on and controlled in the slice header. */
++	rkvenc_write(rkvenc, VEPU580_NAL,
++		     FIELD_PREP(VEPU580_NAL_H264_REF_IDC, 3) |
++		     FIELD_PREP(VEPU580_NAL_H264_TYPE, frame->intra ? 5 : 1));
++	/* Four bits of frame_num and of pic_order_cnt_lsb */
++	rkvenc_write(rkvenc, VEPU580_SPS_H264, 0);
++	rkvenc_write(rkvenc, VEPU580_PPS_H264,
++		     FIELD_PREP(VEPU580_PPS_H264_INIT_QP, RKVENC_H264_PPS_INIT_QP) |
++		     VEPU580_PPS_H264_DEBLOCKING_CONTROL_PRESENT);
++	rkvenc_write(rkvenc, VEPU580_SLICE0_H264,
++		     FIELD_PREP(VEPU580_SLICE0_H264_TYPE,
++				frame->intra ? VEPU580_SLICE0_H264_TYPE_I :
++					       VEPU580_SLICE0_H264_TYPE_P) |
++		     FIELD_PREP(VEPU580_SLICE0_H264_FRAME_NUM, frame->frame_num));
++	rkvenc_write(rkvenc, VEPU580_SLICE1_H264,
++		     FIELD_PREP(VEPU580_SLICE1_H264_IDR_PIC_ID, frame->intra ? 0 : 0xffff) |
++		     FIELD_PREP(VEPU580_SLICE1_H264_POC_LSB,
++				frame->intra ? 0 : (2 * frame->frame_num) &
++						   RKVENC_H264_POC_LSB_MAX));
++	/* No reordering, deblocking on without offsets */
++	rkvenc_write(rkvenc, VEPU580_SLICE2_H264, 0);
++	rkvenc_write(rkvenc, VEPU580_REF_MGMT0_H264, 0);
++
++	/* Rate control off: one QP for every macroblock, the eight areas of
++	 * the QP map and the range of the hardware controller included. */
++	rkvenc_write(rkvenc, VEPU580_RC_CFG, 0);
++	rkvenc_write(rkvenc, VEPU580_RC_QP,
++		     FIELD_PREP(VEPU580_RC_QP_MAX, frame->qp) |
++		     FIELD_PREP(VEPU580_RC_QP_MIN, frame->qp));
++	rkvenc_write(rkvenc, VEPU580_ROI_QP_MINMAX(0), areas);
++	rkvenc_write(rkvenc, VEPU580_ROI_QP_MINMAX(1), areas);
++	rkvenc_write(rkvenc, VEPU580_ROI_QP_MINMAX(2), areas);
++	rkvenc_write(rkvenc, VEPU580_ROI_QP_MINMAX(3),
++		     FIELD_PREP(VEPU580_ROI_QP_MAX_AREA7, frame->qp) |
++		     FIELD_PREP(VEPU580_ROI_QP_MODE, 1));
++	rkvenc_write(rkvenc, VEPU580_MADI_CFG, FIELD_PREP(VEPU580_MADI_THRESHOLD, 25));
++
++	me_ranges(rkvenc, mb_width, mb_height, frame->intra);
++	/* The variance thresholds that select the intra prediction cost
++	 * function, the RDO configuration (chroma cost adjustment, limited
++	 * CAVLC VLC tables, 4x4 inter transform, anti ringing and intra anti
++	 * flicker) and slice cut across lines enabled. */
++	rkvenc_write(rkvenc, VEPU580_INTRA_PRED_COST,
++		     FIELD_PREP(VEPU580_INTRA_PRED_COST_LUMA_VARIANCE, 9) |
++		     FIELD_PREP(VEPU580_INTRA_PRED_COST_CHROMA_VARIANCE, 63));
++	rkvenc_write(rkvenc, VEPU580_RDO_CFG_H264,
++		     VEPU580_RDO_CFG_H264_INTER_4X4 | VEPU580_RDO_CFG_H264_VLC_LIMIT |
++		     VEPU580_RDO_CFG_H264_CHROMA_SPECIAL |
++		     VEPU580_RDO_CFG_H264_CHROMA_COST_ADJUST |
++		     VEPU580_RDO_CFG_H264_ANTI_RING |
++		     VEPU580_RDO_CFG_H264_INTRA_ANTI_FLICKER);
++	rkvenc_write(rkvenc, VEPU580_SLICE_LINES_H264,
++		     VEPU580_SLICE_LINES_H264_CUT_ACROSS_LINES);
++
++	tuning(rkvenc, frame->intra);
++}
++++ b/drivers/media/platform/rockchip/rkvenc/rkvenc_h264.h
+@@ -0,0 +1,45 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * H.264 of the Rockchip RK3588 video encoder (VEPU580)
++ *
++ * Copyright (C) 2026 The LineageOS Project
++ */
++
++#ifndef __RKVENC_H264_H__
++#define __RKVENC_H264_H__
++
++#include <linux/types.h>
++
++struct rkvenc_dev;
++struct rkvenc_frame;
++
++/* The core counts frame_num and pic_order_cnt_lsb with four bits each. */
++#define RKVENC_H264_FRAME_NUM_BITS		4
++#define RKVENC_H264_POC_LSB_BITS		4
++#define RKVENC_H264_FRAME_NUM_MAX		((1 << RKVENC_H264_FRAME_NUM_BITS) - 1)
++#define RKVENC_H264_POC_LSB_MAX		((1 << RKVENC_H264_POC_LSB_BITS) - 1)
++
++/* pic_init_qp of the picture parameter set. The QP of a frame may differ:
++ * the core signals it as slice_qp_delta. */
++#define RKVENC_H264_PPS_INIT_QP			26
++
++/* What decides the level the SPS declares: the lowest one whose limits
++ * (A.3.1, for Baseline and Main) admit the frame size, the macroblocks a
++ * second and the bit rate, and that is at least min_level. A zero rate or
++ * bit rate is no limit. */
++struct rkvenc_h264_limits {
++	u32 min_level;		/* level_idc, 0 for none */
++	u32 mbps;
++	u32 kbps;
++};
++
++/* Writes the SPS and the PPS of the stream (Annex B start codes included)
++ * for pictures of the visible size into buf; returns the number of bytes. */
++size_t rkvenc_h264_headers(unsigned int width, unsigned int height,
++			   const struct rkvenc_h264_limits *limits, u8 *buf);
++
++/* Programs the slice syntax of a frame and the tuning of the mode decision,
++ * what is specific to H.264; rkvenc_hw_setup() does the rest. */
++void rkvenc_h264_setup(struct rkvenc_dev *rkvenc, const struct rkvenc_frame *frame);
++
++#endif /* __RKVENC_H264_H__ */
++++ b/drivers/media/platform/rockchip/rkvenc/rkvenc_hevc.c
+@@ -0,0 +1,478 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * H.265 of the Rockchip RK3588 video encoder (VEPU580)
++ *
++ * Copyright (C) 2026 The LineageOS Project
++ *
++ * The core writes the slice NAL units of Main profile streams itself: one
++ * slice a frame, coding tree blocks of 64 pixels with coding blocks down
++ * to 8, transforms that are not split below the coding block, coding units
++ * that may carry a QP difference, and merge candidates. The VPS, SPS and
++ * PPS that describe them are written here with a bit writer, and the
++ * registers that tell the core what to put into its slices are programmed
++ * here as well, together with the tuning of its mode decision.
++ */
++
++#include <linux/align.h>
++#include <linux/bitfield.h>
++#include <linux/bits.h>
++#include <linux/kernel.h>
++#include <linux/types.h>
++
++#include "rkvenc.h"
++#include "rkvenc_bits.h"
++#include "rkvenc_hevc.h"
++
++/* ---- video, sequence and picture parameter sets ---- */
++
++/* The levels with their limits on the picture size in luma samples, the
++ * luma samples a second and the bit rate of the Main tier in kbit/s
++ * (tables A-6 and A-7). */
++static const struct {
++	u8 level;
++	u32 max_luma_ps;
++	u32 max_luma_sr;
++	u32 max_kbps;
++} hevc_levels[] = {
++	{  30,   55296,   1658880,    128 },	/* 1 */
++	{  60,  245760,   5529600,   1500 },	/* 2 */
++	{  63,  552960,  12441600,   3000 },	/* 2.1 */
++	{  90,  983040,  22118400,   6000 },	/* 3 */
++	{  93, 2088960,  41779200,  10000 },	/* 3.1 */
++	{ 120, 8388608, 133693440,  12000 },	/* 4 */
++	{ 123, 8388608, 133693440,  20000 },	/* 4.1 */
++	{ 150, 35651584, 267386880, 25000 },	/* 5 */
++	{ 153, 35651584, 267386880, 40000 },	/* 5.1 */
++	{ 156, 35651584, 534773760, 60000 },	/* 5.2 */
++	{ 180, 35651584, 1069547520, 60000 },	/* 6 */
++	{ 183, 35651584, 1069547520, 120000 },	/* 6.1 */
++	{ 186, 35651584, 2139095040, 240000 },	/* 6.2 */
++};
++
++/* The lowest level that admits the picture and the limits given, which is
++ * at least min_level. A zero rate or bit rate is no limit. */
++static unsigned int hevc_level(u32 luma_ps, const struct rkvenc_hevc_limits *limits)
++{
++	unsigned int i;
++
++	for (i = 0; i < ARRAY_SIZE(hevc_levels) - 1; i++) {
++		if (luma_ps <= hevc_levels[i].max_luma_ps &&
++		    limits->luma_sr <= hevc_levels[i].max_luma_sr &&
++		    limits->kbps <= hevc_levels[i].max_kbps &&
++		    hevc_levels[i].level >= limits->min_level)
++			break;
++	}
++
++	return hevc_levels[i].level;
++}
++
++/* profile_tier_level(1, 0): the Main profile in the Main tier. */
++static void put_ptl(struct bits *b, u8 level)
++{
++	put_bits(b, 0, 2);			/* general_profile_space */
++	put_bits(b, 0, 1);			/* general_tier_flag */
++	put_bits(b, 1, 5);			/* general_profile_idc */
++	put_bits(b, 1 << 30, 32);		/* general_profile_compatibility_flag[1] */
++	/* A progressive source of frames only, not packed: the four flags. */
++	put_bits(b, 9, 4);
++	put_bits(b, 0, 16);			/* the 44 reserved bits */
++	put_bits(b, 0, 16);
++	put_bits(b, 0, 12);
++	put_bits(b, level, 8);			/* general_level_idc */
++}
++
++size_t rkvenc_hevc_headers(unsigned int width, unsigned int height,
++			   const struct rkvenc_hevc_limits *limits, u8 *buf)
++{
++	/* The core pads the picture to its smallest coding block. */
++	unsigned int aligned_w = ALIGN(width, 8), aligned_h = ALIGN(height, 8);
++	bool crop = aligned_w != width || aligned_h != height;
++	u8 rbsp[128];
++	const u8 vps[] = { 0x40, 0x01 }, sps[] = { 0x42, 0x01 }, pps[] = { 0x44, 0x01 };
++	struct bits b = { rbsp };
++	size_t n = 0;
++	u8 level = hevc_level(aligned_w * aligned_h, limits);
++
++	/* VPS */
++	put_bits(&b, 0, 4);			/* vps_video_parameter_set_id */
++	put_bits(&b, 3, 2);			/* base layer internal and available */
++	put_bits(&b, 0, 6);			/* vps_max_layers_minus1 */
++	put_bits(&b, 0, 3);			/* vps_max_sub_layers_minus1 */
++	put_bits(&b, 1, 1);			/* vps_temporal_id_nesting_flag */
++	put_bits(&b, 0xffff, 16);		/* vps_reserved_0xffff_16bits */
++	put_ptl(&b, level);
++	put_bits(&b, 1, 1);			/* vps_sub_layer_ordering_info_present_flag */
++	put_ue(&b, 1);				/* vps_max_dec_pic_buffering_minus1 */
++	put_ue(&b, 0);				/* vps_num_reorder_pics */
++	put_ue(&b, 0);				/* vps_max_latency_increase_plus1 */
++	put_bits(&b, 0, 6);			/* vps_max_layer_id */
++	put_ue(&b, 0);				/* vps_num_layer_sets_minus1 */
++	put_bits(&b, 0, 1);			/* vps_timing_info_present_flag */
++	put_bits(&b, 0, 1);			/* vps_extension_flag */
++	n += put_nal(&b, vps, 2, buf);
++
++	/* SPS: what the registers of rkvenc_hevc_setup() are programmed for.
++	 * Coding blocks of 8 to 64 pixels, transforms of 4 to 32 that are never
++	 * split below the coding block, and no scaling list, AMP, sample
++	 * adaptive offset, long term references, temporal motion vectors or
++	 * PCM. */
++	b.pos = 0;
++	put_bits(&b, 0, 4);			/* sps_video_parameter_set_id */
++	put_bits(&b, 0, 3);			/* sps_max_sub_layers_minus1 */
++	put_bits(&b, 1, 1);			/* sps_temporal_id_nesting_flag */
++	put_ptl(&b, level);
++	put_ue(&b, 0);				/* sps_seq_parameter_set_id */
++	put_ue(&b, 1);				/* chroma_format_idc: 4:2:0 */
++	put_ue(&b, aligned_w);			/* pic_width_in_luma_samples */
++	put_ue(&b, aligned_h);			/* pic_height_in_luma_samples */
++	/* The padding, on the right and at the bottom, is cropped in units of
++	 * two samples (4:2:0). */
++	put_bits(&b, crop, 1);			/* conformance_window_flag */
++	if (crop) {
++		put_ue(&b, 0);			/* conf_win_left_offset */
++		put_ue(&b, (aligned_w - width) / 2);	/* conf_win_right_offset */
++		put_ue(&b, 0);			/* conf_win_top_offset */
++		put_ue(&b, (aligned_h - height) / 2);	/* conf_win_bottom_offset */
++	}
++	put_ue(&b, 0);				/* bit_depth_luma_minus8 */
++	put_ue(&b, 0);				/* bit_depth_chroma_minus8 */
++	put_ue(&b, RKVENC_HEVC_POC_LSB_BITS - 4);	/* log2_max_pic_order_cnt_lsb_minus4 */
++	put_bits(&b, 1, 1);			/* sps_sub_layer_ordering_info_present_flag */
++	put_ue(&b, 1);				/* sps_max_dec_pic_buffering_minus1 */
++	put_ue(&b, 0);				/* sps_num_reorder_pics */
++	put_ue(&b, 0);				/* sps_max_latency_increase_plus1 */
++	put_ue(&b, 0);				/* log2_min_luma_coding_block_size_minus3 */
++	put_ue(&b, 3);				/* log2_diff_max_min_luma_coding_block_size */
++	put_ue(&b, 0);				/* log2_min_luma_transform_block_size_minus2 */
++	put_ue(&b, 3);				/* log2_diff_max_min_luma_transform_block_size */
++	put_ue(&b, 0);				/* max_transform_hierarchy_depth_inter */
++	put_ue(&b, 0);				/* max_transform_hierarchy_depth_intra */
++	put_bits(&b, 0, 1);			/* scaling_list_enabled_flag */
++	put_bits(&b, 0, 1);			/* amp_enabled_flag */
++	put_bits(&b, 0, 1);			/* sample_adaptive_offset_enabled_flag */
++	put_bits(&b, 0, 1);			/* pcm_enabled_flag */
++	put_ue(&b, 0);				/* num_short_term_ref_pic_sets */
++	put_bits(&b, 0, 1);			/* long_term_ref_pics_present_flag */
++	put_bits(&b, 0, 1);			/* sps_temporal_mvp_enabled_flag */
++	put_bits(&b, 1, 1);			/* strong_intra_smoothing_enabled_flag */
++	put_bits(&b, 0, 1);			/* vui_parameters_present_flag */
++	put_bits(&b, 0, 1);			/* sps_extension_flag */
++	n += put_nal(&b, sps, 2, buf + n);
++
++	/* PPS */
++	b.pos = 0;
++	put_ue(&b, 0);				/* pps_pic_parameter_set_id */
++	put_ue(&b, 0);				/* pps_seq_parameter_set_id */
++	put_bits(&b, 0, 1);			/* dependent_slice_segments_enabled_flag */
++	put_bits(&b, 0, 1);			/* output_flag_present_flag */
++	put_bits(&b, 0, 3);			/* num_extra_slice_header_bits */
++	put_bits(&b, 0, 1);			/* sign_data_hiding_enabled_flag */
++	put_bits(&b, 1, 1);			/* cabac_init_present_flag */
++	put_ue(&b, 0);				/* num_ref_idx_l0_default_active_minus1 */
++	put_ue(&b, 0);				/* num_ref_idx_l1_default_active_minus1 */
++	put_se(&b, RKVENC_HEVC_PPS_INIT_QP - 26);	/* init_qp_minus26 */
++	put_bits(&b, 0, 1);			/* constrained_intra_pred_flag */
++	put_bits(&b, 0, 1);			/* transform_skip_enabled_flag */
++	put_bits(&b, 1, 1);			/* cu_qp_delta_enabled_flag */
++	put_ue(&b, 0);				/* diff_cu_qp_delta_depth */
++	put_se(&b, 0);				/* pps_cb_qp_offset */
++	put_se(&b, 0);				/* pps_cr_qp_offset */
++	put_bits(&b, 0, 1);			/* pps_slice_chroma_qp_offsets_present_flag */
++	put_bits(&b, 0, 1);			/* weighted_pred_flag */
++	put_bits(&b, 0, 1);			/* weighted_bipred_flag */
++	put_bits(&b, 0, 1);			/* transquant_bypass_enabled_flag */
++	put_bits(&b, 0, 1);			/* tiles_enabled_flag */
++	put_bits(&b, 0, 1);			/* entropy_coding_sync_enabled_flag */
++	put_bits(&b, 0, 1);			/* pps_loop_filter_across_slices_enabled_flag */
++	/* The deblocking filter is on, without offsets, and no slice changes
++	 * that. */
++	put_bits(&b, 1, 1);			/* deblocking_filter_control_present_flag */
++	put_bits(&b, 0, 1);			/* deblocking_filter_override_enabled_flag */
++	put_bits(&b, 0, 1);			/* pps_deblocking_filter_disabled_flag */
++	put_se(&b, 0);				/* pps_beta_offset_div2 */
++	put_se(&b, 0);				/* pps_tc_offset_div2 */
++	put_bits(&b, 0, 1);			/* pps_scaling_list_data_present_flag */
++	put_bits(&b, 0, 1);			/* lists_modification_present_flag */
++	put_ue(&b, 0);				/* log2_parallel_merge_level_minus2 */
++	put_bits(&b, 0, 1);			/* slice_segment_header_extension_present_flag */
++	put_bits(&b, 0, 1);			/* pps_extension_flag */
++	n += put_nal(&b, pps, 2, buf + n);
++
++	return n;
++}
++
++/* ---- motion estimation ---- */
++
++/* The range of the coarse motion search, in blocks of 16 pixels: the range
++ * in pixels on each side, halved in a picture that cannot hold it with a
++ * margin of 60 pixels, and in units of four pixels the last one of each half
++ * left out. */
++static unsigned int coarse_range(unsigned int picture, unsigned int range,
++				 unsigned int small)
++{
++	unsigned int half;
++
++	if (picture < range + 60 || picture <= small)
++		range = min_t(unsigned int, range, picture) / 4 * 2;
++	half = range / 2;
++
++	return (half - 1) / 16;
++}
++
++static void me_ranges(struct rkvenc_dev *rkvenc, unsigned int width,
++		      unsigned int height)
++{
++	unsigned int pic_w64 = ALIGN(width, 64) / 64;
++	unsigned int cme_h = coarse_range(width, 384, 352);
++	unsigned int cme_v = coarse_range(height, 256, 288);
++
++	rkvenc_write(rkvenc, VEPU580_ME_RANGE,
++		     FIELD_PREP(VEPU580_ME_RANGE_CME_H, cme_h) |
++		     FIELD_PREP(VEPU580_ME_RANGE_CME_V, cme_v) |
++		     FIELD_PREP(VEPU580_ME_RANGE_RME_H, 7) |
++		     FIELD_PREP(VEPU580_ME_RANGE_RME_V, 5) |
++		     FIELD_PREP(VEPU580_ME_RANGE_FRAME_NUM_DELTA, 1));
++	/* The predicted motion vectors come from the nearest candidates. */
++	rkvenc_write(rkvenc, VEPU580_ME_CFG,
++		     FIELD_PREP(VEPU580_ME_CFG_PMV_MIN_DIST_H, 5) |
++		     FIELD_PREP(VEPU580_ME_CFG_PMV_MIN_DIST_V, 5) |
++		     FIELD_PREP(VEPU580_ME_CFG_PMV_NUM, 2));
++	rkvenc_me_cache(rkvenc, pic_w64, cme_h, cme_v, width <= 3072 ? 1 : 3);
++}
++
++/* ---- tuning of the mode decision ---- */
++
++/* Chroma weights (0x1084, 24 words) */
++static const u32 chroma_weight[] = {
++	0x50800080, 0x00330000, 0xa1000100, 0x00660000, 0x42000200, 0x00cc0001,
++	0x84000400, 0x01980002, 0x08000800, 0x03300005, 0x10001000, 0x0660000a,
++	0x20002000, 0x0cc00014, 0x40004000, 0x19800028, 0x80008000, 0x33000050,
++	0x00010000, 0x660000a1, 0x00020000, 0xcc000142, 0xff83ffff, 0x000001ff,
++};
++
++/* 0x1700: the cost thresholds and weights of the block sizes */
++static const u32 cost_threshold[] = {
++	0x00060002, 0x00240010, 0x00060002, 0x00240010, 0x00000000, 0x00000000,
++	0x00000000, 0x14151617, 0x001a1816, 0x12111111, 0x00121211,
++};
++
++/* 0x1760: the coarse, refined and fine motion estimation */
++static const u32 me_cost[] = {
++	0x00000304, 0x08014020, 0x00200010, 0x00600060, 0x08030030, 0x08004010,
++	0x00100010, 0x00010010,
++};
++
++/* 0x1800: the weight of the SATD cost for every QP */
++static const u32 satd_weight[] = {
++	0x00000183, 0x000001b2, 0x000001e7, 0x00000223, 0x00000266, 0x000002b1,
++	0x00000305, 0x00000364, 0x000003ce, 0x00000445, 0x000004cb, 0x00000562,
++	0x0000060a, 0x000006c8, 0x0000079c, 0x0000088b, 0x00000996, 0x00000ac3,
++	0x00000c14, 0x00000d8f, 0x00000f38, 0x00001115, 0x0000132d, 0x00001586,
++	0x00001829, 0x00001b1e, 0x00001e70, 0x0000222b, 0x0000265a, 0x00002b0c,
++	0x00003052, 0x0000363c, 0x00003ce1, 0x00004455, 0x00004cb4, 0x00005618,
++	0x000060a3, 0x00006c79, 0x000079c2, 0x000088ab, 0x00009967, 0x0000ac30,
++	0x0000c147, 0x0000d8f2, 0x0000f383, 0x00011155, 0x000132ce, 0x00015861,
++	0x0001828d, 0x0001b1e4, 0x0001e706, 0x000222ab,
++};
++
++/* 0x1900: the weight of the RDO cost for every QP, intra frames */
++static const u32 rdo_weight_intra[] = {
++	0x00000049, 0x0000005c, 0x00000074, 0x00000092, 0x000000b8, 0x000000e8,
++	0x00000124, 0x00000170, 0x000001cf, 0x00000248, 0x000002df, 0x0000039f,
++	0x0000048f, 0x000005bf, 0x0000073d, 0x0000091f, 0x00000b7e, 0x00000e7a,
++	0x0000123d, 0x000016fb, 0x00001cf4, 0x0000247b, 0x00002df6, 0x000039e9,
++	0x000048f6, 0x00005bed, 0x000073d1, 0x000091ec, 0x0000b7d9, 0x0000e7a2,
++	0x000123d7, 0x00016fb2, 0x0001cf44, 0x000247ae, 0x0002df64, 0x00039e89,
++	0x00048f5c, 0x0005bec8, 0x00073d12, 0x00091eb8, 0x000b7d90, 0x000e7a23,
++	0x00123d71, 0x0016fb20, 0x001cf446, 0x00247ae1, 0x002df640, 0x0039e88c,
++	0x0048f5c3, 0x005bec81, 0x0073d119, 0x0091eb85,
++};
++
++/* 0x1900: the weight of the RDO cost for every QP, inter frames */
++static const u32 rdo_weight_inter[] = {
++	0x00000070, 0x00000089, 0x000000b0, 0x000000e0, 0x00000112, 0x00000160,
++	0x000001c0, 0x00000224, 0x000002c0, 0x00000380, 0x00000448, 0x00000580,
++	0x00000700, 0x00000890, 0x00000b00, 0x00000e00, 0x00001120, 0x00001600,
++	0x00001c00, 0x00002240, 0x00002c00, 0x00003800, 0x00004480, 0x00005800,
++	0x00007000, 0x00008900, 0x0000b000, 0x0000e000, 0x00011200, 0x00016000,
++	0x0001c000, 0x00022400, 0x0002c000, 0x00038000, 0x00044800, 0x00058000,
++	0x00070000, 0x00089000, 0x000b0000, 0x000e0000, 0x00112000, 0x00160000,
++	0x001c0000, 0x00224000, 0x002c0000, 0x00380000, 0x00448000, 0x00580000,
++	0x00700000, 0x00890000, 0x00b00000, 0x00e00000,
++};
++
++/* 0x1b00: the classification of intra blocks */
++static const u32 intra_class[] = {
++	0x0e34c2ca, 0x074083c9, 0x061c824a, 0x0d10c14b, 0x0e3d0452, 0x15314353,
++	0x165544d2, 0x0f6105d1, 0x165d8699, 0x1d51c55b, 0x1e75c69b, 0x178187d9,
++	0x1e7e0862, 0x04703742, 0x051030a2, 0x1f1e01a1, 0x0689268a, 0x1809e58e,
++};
++
++/* 0x1c00: the classification of intra blocks, continued */
++static const u32 intra_class_tail[] = {
++	0x00c80040, 0x20820820, 0x00820820, 0x00000000, 0x00000000, 0x00000000,
++	0x00000000, 0x00000000, 0x0d34d34d, 0x0034d34d, 0x5cc65cc6, 0x5cc65cc6,
++	0x5cc65cc6, 0x5cc65cc6, 0x00005cc6, 0x00004e20, 0x00000000, 0x00004e20,
++	0x00000000, 0x00004e20, 0x00000000, 0x00004e20, 0x00000000, 0x00004e20,
++	0x00000000, 0x00004e20, 0x00000000, 0x00004e20, 0x00000000, 0x00004e20,
++	0x00000000, 0x00004e20, 0x00000000, 0x01900040, 0x00000008, 0x00640064,
++	0x12492492, 0x00000000, 0x00000000, 0x00000000, 0x10410410, 0x00000000,
++	0x00000000, 0x00000000, 0x00004e20, 0x00000000, 0x00004e20, 0x00000000,
++	0x00004e20, 0x00000000, 0x00004e20, 0x00000000, 0x00004e20,
++};
++
++/* 0x2000: the thresholds and weights of the RDO decision */
++static const u32 rdo[] = {
++	0x00000003, 0x00900020, 0x0000012c, 0x0190001f, 0x0190001f, 0x0190001f,
++	0x0190001f, 0x00101010, 0x00101010, 0x00101010, 0x00101010, 0x00040018,
++	0x00080006, 0x0190001f, 0x0190001f, 0x0190001f, 0x0190001f, 0x0a0a0a10,
++	0x000f0e0e, 0x00100f0f, 0x00101010, 0x00300018, 0x00000040, 0x0190001f,
++	0x0190001f, 0x0190001f, 0x0190001f, 0x0019191a, 0x00171819, 0x00121315,
++	0x00101010, 0x00900020, 0x0000012c, 0x0190001f, 0x0190001f, 0x0190001f,
++	0x0190001f, 0x00101010, 0x00101010, 0x00101010, 0x00101010, 0x00040018,
++	0x00080006, 0x0190001f, 0x0190001f, 0x0190001f, 0x0190001f, 0x0b0b0b12,
++	0x000d0d0d, 0x000f0f0f, 0x00101010, 0x00300018, 0x00000040, 0x0190001f,
++	0x0190001f, 0x0190001f, 0x0190001f, 0x0019191a, 0x00171819, 0x00121315,
++	0x00101010, 0x00900020, 0x0000012c, 0x0190001f, 0x0190001f, 0x0190001f,
++	0x0190001f, 0x00101010, 0x00101010, 0x00101010, 0x00101010, 0x00180018,
++	0x00600030, 0x0190001f, 0x0190001f, 0x0190001f, 0x0190001f, 0x10101010,
++	0x00101010, 0x00101010, 0x00101010, 0x00300018, 0x00000040, 0x0190001f,
++	0x0190001f, 0x0190001f, 0x0190001f, 0x0019191a, 0x00171819, 0x00121315,
++	0x00101010, 0x00900020, 0x0000012c, 0x0190001f, 0x0190001f, 0x0190001f,
++	0x0190001f, 0x00101010, 0x00101010, 0x00101010, 0x00101010, 0x00180018,
++	0x00600030, 0x0190001f, 0x0190001f, 0x0190001f, 0x0190001f, 0x10101010,
++	0x00101010, 0x00101010, 0x00101010, 0x006000a0, 0xb410001e, 0x006000a0,
++	0x3210001e, 0x00061616, 0x00200040, 0x00400024, 0xa0040009, 0x0019001f,
++	0xa0040009, 0x0019001f,
++};
++
++static void write_table(struct rkvenc_dev *rkvenc, u32 reg, const u32 *table,
++			unsigned int count)
++{
++	unsigned int i;
++
++	for (i = 0; i < count; i++)
++		rkvenc_write(rkvenc, reg + i * 4, table[i]);
++}
++
++/* The thresholds and weights with which the core decides between intra,
++ * inter and skip for every coding unit, and what it measures the candidates
++ * with. These are the default values of the vendor HAL (mpp, hal/rkenc/
++ * h265e/hal_h265e_vepu580.c: vepu580_h265_sobel_cfg, _rdo_cfg, _rdo_bias_cfg
++ * and _global_cfg_set), the starting point of this driver; the weight of
++ * the RDO cost is that of intra frames or of inter frames. */
++static void tuning(struct rkvenc_dev *rkvenc, bool intra)
++{
++	unsigned int i;
++
++	rkvenc_write(rkvenc, VEPU580_MADI_CFG, FIELD_PREP(VEPU580_MADI_THRESHOLD, 25));
++	/* The core reads the chroma weights from the offset it is given: the
++	 * start of the table for an intra frame, an offset of three for an
++	 * inter one. */
++	rkvenc_write(rkvenc, VEPU580_KLUT_OFFSET,
++		     FIELD_PREP(VEPU580_KLUT_CHROMA_OFFSET, intra ? 0 : 3));
++	for (i = 0; i < ARRAY_SIZE(chroma_weight); i++)
++		rkvenc_write(rkvenc, VEPU580_KLUT_WEIGHT + i * 4, chroma_weight[i]);
++
++	write_table(rkvenc, VEPU580_INTRA_COST, cost_threshold, ARRAY_SIZE(cost_threshold));
++	write_table(rkvenc, VEPU580_CIME_CFG, me_cost, ARRAY_SIZE(me_cost));
++	write_table(rkvenc, VEPU580_SATD_WEIGHT_QP(0), satd_weight, ARRAY_SIZE(satd_weight));
++	write_table(rkvenc, VEPU580_RDO_WEIGHT_QP(0),
++		    intra ? rdo_weight_intra : rdo_weight_inter,
++		    ARRAY_SIZE(rdo_weight_intra));
++	write_table(rkvenc, VEPU580_INTRA_CLASS, intra_class, ARRAY_SIZE(intra_class));
++	write_table(rkvenc, VEPU580_INTRA_CLASS_EXT, intra_class_tail,
++		    ARRAY_SIZE(intra_class_tail));
++	write_table(rkvenc, VEPU580_RDO_SUBJECTIVE, rdo, ARRAY_SIZE(rdo));
++}
++
++/* ---- frame ---- */
++
++void rkvenc_hevc_setup(struct rkvenc_dev *rkvenc, const struct rkvenc_frame *frame)
++{
++	bool intra = frame->intra;
++	unsigned int ctus = ALIGN(frame->width, 64) / 64 * ALIGN(frame->height, 64) / 64;
++	u32 areas = frame->qp | frame->qp << 6 | frame->qp << 12 | frame->qp << 18 |
++		    frame->qp << 24;
++
++	/* What tells the core how to count: the coding tree blocks of the
++	 * picture, by their logarithm, and how many pictures the reference
++	 * list holds (one: it does not write a list modification). */
++	rkvenc_update(rkvenc, VEPU580_COMMON_CFG,
++		      VEPU580_COMMON_CFG_NUM_PIC_TOTAL_CUR | VEPU580_COMMON_CFG_LOG2_CTU_NUM,
++		      FIELD_PREP(VEPU580_COMMON_CFG_NUM_PIC_TOTAL_CUR, intra ? 0 : 1) |
++		      FIELD_PREP(VEPU580_COMMON_CFG_LOG2_CTU_NUM,
++				 ctus > 1 ? fls(ctus - 1) : 0));
++
++	/* Slice syntax, as the parameter sets describe it. An IDR (I) or a
++	 * trailing (P) slice, every frame a reference frame. A P frame names
++	 * its reference, the frame before, in a short term reference picture
++	 * set of its own; the picture order count, sixteen bits, counts from
++	 * the IDR. */
++	rkvenc_write(rkvenc, VEPU580_NAL,
++		     FIELD_PREP(VEPU580_NAL_HEVC_TYPE,
++				intra ? VEPU580_NAL_HEVC_IDR_W_RADL :
++					VEPU580_NAL_HEVC_TRAIL_R));
++	rkvenc_write(rkvenc, VEPU580_SPS,
++		     FIELD_PREP(VEPU580_SPS_HEVC_LOG2_MAX_POC_LSB_MINUS4,
++				RKVENC_HEVC_POC_LSB_BITS - 4) |
++		     VEPU580_SPS_HEVC_STRONG_INTRA_SMOOTHING);
++	rkvenc_write(rkvenc, VEPU580_PPS,
++		     FIELD_PREP(VEPU580_PPS_HEVC_INIT_QP, RKVENC_HEVC_PPS_INIT_QP) |
++		     VEPU580_PPS_HEVC_CABAC_INIT_PRESENT |
++		     VEPU580_PPS_HEVC_CU_QP_DELTA_ENABLED);
++	rkvenc_write(rkvenc, VEPU580_SLICE0,
++		     FIELD_PREP(VEPU580_SLICE0_HEVC_TYPE,
++				intra ? VEPU580_SLICE0_HEVC_TYPE_I : VEPU580_SLICE0_HEVC_TYPE_P) |
++		     (intra ? 0 : VEPU580_SLICE0_HEVC_CABAC_INIT_FLAG |
++				 VEPU580_SLICE0_HEVC_MERGE_UP |
++				 VEPU580_SLICE0_HEVC_MERGE_LEFT));
++	/* Two merge candidates; the collocated picture, unused without
++	 * temporal motion vectors, from list 0. */
++	rkvenc_write(rkvenc, VEPU580_SLICE1,
++		     FIELD_PREP(VEPU580_SLICE1_HEVC_QP, frame->qp) |
++		     FIELD_PREP(VEPU580_SLICE1_HEVC_MAX_MERGE_CAND, 2) |
++		     VEPU580_SLICE1_HEVC_COLLOCATED_FROM_L0);
++	rkvenc_write(rkvenc, VEPU580_SLICE2,
++		     FIELD_PREP(VEPU580_SLICE2_HEVC_POC_LSB,
++				intra ? 0 : frame->frame_num & RKVENC_HEVC_POC_LSB_MAX));
++	/* One negative entry, the previous picture, used by the current one. */
++	rkvenc_write(rkvenc, VEPU580_REFS0, 0);
++	rkvenc_write(rkvenc, VEPU580_REFS1,
++		     intra ? 0 : FIELD_PREP(VEPU580_REFS1_HEVC_NUM_NEGATIVE_PICS, 1) |
++				 VEPU580_REFS1_HEVC_USED_BY_CURR_S0);
++	rkvenc_write(rkvenc, VEPU580_REFS2, 0);
++	rkvenc_write(rkvenc, VEPU580_REFS3, 0);
++	rkvenc_write(rkvenc, VEPU580_LONG_REFS0, 0);
++	rkvenc_write(rkvenc, VEPU580_LONG_REFS1, 0);
++
++	/* No tiles, no variance threshold to select the intra prediction cost
++	 * function. */
++	rkvenc_write(rkvenc, VEPU580_TILE_HEVC, 0);
++	rkvenc_write(rkvenc, VEPU580_TILE_POS_HEVC, 0);
++	rkvenc_write(rkvenc, VEPU580_INTRA_PRED_COST, 0);
++	/* The RDO configuration: four special chroma candidates, three
++	 * interpolation candidates for every coding unit size, the intra modes
++	 * of 4 to 32 pixels, the chroma cost adjustment; a flat scaling list. */
++	rkvenc_write(rkvenc, VEPU580_RDO_CFG_HEVC,
++		     VEPU580_RDO_CFG_HEVC_CHROMA_SPECIAL |
++		     FIELD_PREP(VEPU580_RDO_CFG_HEVC_CU_INTER, 0x6db) |
++		     FIELD_PREP(VEPU580_RDO_CFG_HEVC_CU_INTRA, 0xf) |
++		     VEPU580_RDO_CFG_HEVC_CHROMA_COST_ADJUST);
++
++	/* Rate control off: one QP for every coding unit, the eight areas of
++	 * the QP map and the range of the hardware controller included. */
++	rkvenc_write(rkvenc, VEPU580_RC_CFG, 0);
++	rkvenc_write(rkvenc, VEPU580_RC_QP,
++		     FIELD_PREP(VEPU580_RC_QP_MAX, frame->qp) |
++		     FIELD_PREP(VEPU580_RC_QP_MIN, frame->qp));
++	rkvenc_write(rkvenc, VEPU580_ROI_QP_MINMAX(0), areas);
++	rkvenc_write(rkvenc, VEPU580_ROI_QP_MINMAX(1), areas);
++	rkvenc_write(rkvenc, VEPU580_ROI_QP_MINMAX(2), areas);
++	rkvenc_write(rkvenc, VEPU580_ROI_QP_MINMAX(3),
++		     FIELD_PREP(VEPU580_ROI_QP_MAX_AREA7, frame->qp) |
++		     FIELD_PREP(VEPU580_ROI_QP_MODE, 1));
++
++	me_ranges(rkvenc, frame->width, frame->height);
++	tuning(rkvenc, intra);
++}
++++ b/drivers/media/platform/rockchip/rkvenc/rkvenc_hevc.h
+@@ -0,0 +1,43 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * H.265 of the Rockchip RK3588 video encoder (VEPU580)
++ *
++ * Copyright (C) 2026 The LineageOS Project
++ */
++
++#ifndef __RKVENC_HEVC_H__
++#define __RKVENC_HEVC_H__
++
++#include <linux/types.h>
++
++struct rkvenc_dev;
++struct rkvenc_frame;
++
++/* The core counts the picture order count with sixteen bits. */
++#define RKVENC_HEVC_POC_LSB_BITS		16
++#define RKVENC_HEVC_POC_LSB_MAX		((1 << RKVENC_HEVC_POC_LSB_BITS) - 1)
++
++/* init_qp of the picture parameter set. The QP of a frame may differ: the
++ * core signals it as slice_qp_delta. */
++#define RKVENC_HEVC_PPS_INIT_QP			26
++
++/* What decides the level the SPS declares: the lowest one whose limits
++ * (A-6, Main tier) admit the picture size in luma samples, the luma samples
++ * a second and the bit rate, and that is at least min_level. A zero rate or
++ * bit rate is no limit. */
++struct rkvenc_hevc_limits {
++	u32 min_level;		/* level_idc, 0 for none */
++	u64 luma_sr;
++	u32 kbps;
++};
++
++/* Writes the VPS, SPS and PPS of the stream (Annex B start codes included)
++ * for pictures of the visible size into buf; returns the number of bytes. */
++size_t rkvenc_hevc_headers(unsigned int width, unsigned int height,
++			   const struct rkvenc_hevc_limits *limits, u8 *buf);
++
++/* Programs the slice syntax of a frame and the tuning of the mode decision,
++ * what is specific to H.265; rkvenc_hw_setup() does the rest. */
++void rkvenc_hevc_setup(struct rkvenc_dev *rkvenc, const struct rkvenc_frame *frame);
++
++#endif /* __RKVENC_HEVC_H__ */
++++ b/drivers/media/platform/rockchip/rkvenc/rkvenc_video.c
+@@ -0,0 +1,1383 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * V4L2 memory-to-memory device of the Rockchip RK3588 video encoder (VEPU580)
++ *
++ * Copyright (C) 2026 The LineageOS Project
++ *
++ * One video node encodes H.264: the output queue carries the source pictures
++ * (NV12 or 8 bit RGB), the capture queue receives the bit stream with Annex B
++ * start codes. Every frame is a reference frame; an IDR opens the stream and
++ * recurs every gop_size frames. The rate control chooses the QP of every
++ * frame before the core encodes it; the core always runs with a constant QP.
++ */
++
++#include <linux/align.h>
++#include <linux/bitfield.h>
++#include <linux/dma-mapping.h>
++#include <linux/math.h>
++#include <linux/math64.h>
++#include <linux/minmax.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/sizes.h>
++#include <linux/slab.h>
++#include <linux/string.h>
++#include <linux/videodev2.h>
++#include <linux/wait.h>
++
++#include <media/v4l2-common.h>
++#include <media/v4l2-ctrls.h>
++#include <media/v4l2-device.h>
++#include <media/v4l2-event.h>
++#include <media/v4l2-ioctl.h>
++#include <media/v4l2-mem2mem.h>
++#include <media/videobuf2-dma-contig.h>
++#include <media/videobuf2-v4l2.h>
++
++#include "rkvenc.h"
++#include "rkvenc_h264.h"
++#include "rkvenc_hevc.h"
++
++#define RKVENC_NAME		"rockchip-rkvenc"
++
++static const struct v4l2_frmsize_stepwise frmsize = {
++	.min_width = 64, .max_width = 8192, .step_width = 2,
++	.min_height = 64, .max_height = 8192, .step_height = 2,
++};
++
++/* The source formats. The core takes YUV 4:2:0 semi-planar, or 8 bit RGB as
++ * B, G, R, A in that byte order, and swaps bytes into the order of the source:
++ * bit 1 of SRC_FORMAT exchanges red and blue (R, G, B, A), bit 0 moves the
++ * alpha to the first byte (A, B, G, R), both give A, R, G, B. The formats
++ * below are listed with their byte order in memory as the V4L2 documentation
++ * defines it. */
++struct rkvenc_format {
++	u32 fourcc;
++	u32 num_planes;
++	u32 bytes_per_pixel;
++	bool rgb;
++	u32 swap;
++};
++
++static const struct rkvenc_format formats[] = {
++	{ V4L2_PIX_FMT_NV12M, 2, 1, false, 0 },
++	{ V4L2_PIX_FMT_NV12, 1, 1, false, 0 },
++	{ V4L2_PIX_FMT_NV21M, 2, 1, false, VEPU580_SRC_FORMAT_SWAP_R_B_U_V },
++	{ V4L2_PIX_FMT_NV21, 1, 1, false, VEPU580_SRC_FORMAT_SWAP_R_B_U_V },
++	/* B G R A, B G R X */
++	{ V4L2_PIX_FMT_ABGR32, 1, 4, true, 0 },
++	{ V4L2_PIX_FMT_XBGR32, 1, 4, true, 0 },
++	/* R G B A, R G B X */
++	{ V4L2_PIX_FMT_RGBA32, 1, 4, true, VEPU580_SRC_FORMAT_SWAP_R_B_U_V },
++	{ V4L2_PIX_FMT_RGBX32, 1, 4, true, VEPU580_SRC_FORMAT_SWAP_R_B_U_V },
++	/* A B G R, X B G R */
++	{ V4L2_PIX_FMT_BGRA32, 1, 4, true, VEPU580_SRC_FORMAT_SWAP_ALPHA },
++	{ V4L2_PIX_FMT_BGRX32, 1, 4, true, VEPU580_SRC_FORMAT_SWAP_ALPHA },
++	/* A R G B, X R G B */
++	{ V4L2_PIX_FMT_ARGB32, 1, 4, true,
++	  VEPU580_SRC_FORMAT_SWAP_ALPHA | VEPU580_SRC_FORMAT_SWAP_R_B_U_V },
++	{ V4L2_PIX_FMT_XRGB32, 1, 4, true,
++	  VEPU580_SRC_FORMAT_SWAP_ALPHA | VEPU580_SRC_FORMAT_SWAP_R_B_U_V },
++};
++
++/* The colour conversion of an RGB source: the integer approximations of the
++ * colour matrices, weights in 1/256 and signed, Y' = (r R + g G + b B) >> 8
++ * + offset and so for Cb and Cr; [full range][BT.709][Y, Cb, Cr][R, G, B,
++ * offset]. */
++static const int csc_matrix[2][2][3][4] = {
++	{
++		{ { 66, 129, 25, 16 }, { -38, -74, 112, 128 }, { 112, -94, -18, 128 } },
++		{ { 47, 157, 16, 16 }, { -26, -87, 112, 128 }, { 112, -102, -10, 128 } },
++	}, {
++		{ { 77, 150, 29, 0 }, { -43, -85, 128, 128 }, { 128, -107, -21, 128 } },
++		{ { 54, 183, 18, 0 }, { -29, -99, 128, 128 }, { 128, -116, -12, 128 } },
++	},
++};
++
++struct rkvenc_q_data {
++	const struct rkvenc_format *fmt;	/* NULL for the bit stream */
++	struct v4l2_pix_format_mplane pix;
++	struct v4l2_fract timeperframe;	/* of the source pictures */
++};
++
++struct rkvenc_ctx {
++	struct v4l2_fh fh;
++	struct v4l2_ctrl_handler ctrl_handler;
++	struct rkvenc_dev *rkvenc;
++
++	struct rkvenc_q_data src;		/* the source pictures */
++	struct rkvenc_q_data dst;		/* the bit stream */
++
++	struct v4l2_ctrl *i_qp;
++	struct v4l2_ctrl *p_qp;
++	struct v4l2_ctrl *gop_size;
++	struct v4l2_ctrl *header_mode;
++	struct v4l2_ctrl *prepend_headers;
++	struct v4l2_ctrl *level;
++	struct v4l2_ctrl *hevc_level;
++	struct v4l2_ctrl *rc_enable;
++	struct v4l2_ctrl *bitrate;
++	struct v4l2_ctrl *bitrate_mode;
++
++	/* The reconstruction (compressed: a header and a body) and the
++	 * down-sampled picture of two frames: one is written while the other
++	 * is the reference of a P frame. */
++	struct rkvenc_buffer rec[2];
++	struct rkvenc_buffer dsp[2];
++	size_t rec_header;
++
++	/* The stream, from the start of streaming on. */
++	bool headers_pending;		/* SPS and PPS go out before the next frame */
++	bool next_idr;			/* the next frame is an IDR */
++	bool force_key;			/* asked for by V4L2_CID_MPEG_VIDEO_FORCE_KEY_FRAME */
++	bool aborting;
++	unsigned int pm_queues;		/* bit 0: the output queue, bit 1: the capture
++					 * queue: those that hold a reference on the
++					 * power domain (they stream) */
++	u32 sequence;			/* frames encoded so far */
++	u32 frame_num;			/* frame_num of the slice headers */
++	u32 slot;			/* the reconstruction buffer the next frame writes */
++
++	/* Rate control: the error of the last frames against their budget, in
++	 * bits and smoothed, and the QP of an inter frame the controller keeps;
++	 * both in sixteenths. */
++	s64 rc_error;
++	s64 rc_qp;
++
++	/* The frame the core is encoding. */
++	struct rkvenc_frame frame;
++};
++
++struct rkvenc_video {
++	struct rkvenc_dev *rkvenc;
++	struct v4l2_device v4l2_dev;
++	struct video_device vfd;
++	struct v4l2_m2m_dev *m2m_dev;
++	struct mutex lock;		/* of the queues and the ioctls */
++};
++
++static struct rkvenc_ctx *fh_to_ctx(struct v4l2_fh *fh)
++{
++	return container_of(fh, struct rkvenc_ctx, fh);
++}
++
++static struct rkvenc_video *file_to_video(struct file *file)
++{
++	return video_get_drvdata(video_devdata(file));
++}
++
++static struct rkvenc_q_data *type_to_q_data(struct rkvenc_ctx *ctx, u32 type)
++{
++	return type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE ? &ctx->src : &ctx->dst;
++}
++
++static const struct rkvenc_format *find_format(u32 fourcc)
++{
++	unsigned int i;
++
++	for (i = 0; i < ARRAY_SIZE(formats); i++)
++		if (formats[i].fourcc == fourcc)
++			return &formats[i];
++
++	return NULL;
++}
++
++/* ---- colour conversion ---- */
++
++/* The matrix an RGB source is converted with: BT.709 unless the source asks
++ * for BT.601 (explicitly, or through its colour space), to the full range
++ * only if the source says so. */
++static void rkvenc_csc_params(const struct v4l2_pix_format_mplane *pix,
++			      bool *bt709, bool *full)
++{
++	bool enc_709 = false, enc_601 = false;
++	u32 enc = pix->ycbcr_enc;
++
++	switch (enc) {
++	case V4L2_YCBCR_ENC_709:
++	case V4L2_YCBCR_ENC_XV709:
++		enc_709 = true;
++		break;
++	case V4L2_YCBCR_ENC_601:
++	case V4L2_YCBCR_ENC_XV601:
++		enc_601 = true;
++		break;
++	}
++
++	*full = pix->quantization == V4L2_QUANTIZATION_FULL_RANGE ||
++		enc == V4L2_YCBCR_ENC_XV601 || enc == V4L2_YCBCR_ENC_XV709;
++	*bt709 = enc_709 || (!enc_601 &&
++			     (pix->colorspace == V4L2_COLORSPACE_REC709 ||
++			      pix->colorspace == V4L2_COLORSPACE_SRGB ||
++			      pix->colorspace == V4L2_COLORSPACE_DCI_P3 ||
++			      pix->colorspace == V4L2_COLORSPACE_BT2020));
++}
++
++/* The SRC_CSC_WEIGHT_Y, _U, _V and SRC_CSC_OFFSET values: the weights go in
++ * as blue, green, red, nine bits two's complement each. */
++static void rkvenc_csc_registers(const struct v4l2_pix_format_mplane *pix,
++				 u32 csc[4])
++{
++	const int (*c)[4];
++	bool bt709, full;
++	unsigned int i;
++
++	rkvenc_csc_params(pix, &bt709, &full);
++	c = csc_matrix[full][bt709];
++	for (i = 0; i < 3; i++)
++		csc[i] = (c[i][2] & 0x1ff) | ((c[i][1] & 0x1ff) << 9) |
++			 ((c[i][0] & 0x1ff) << 18);
++	csc[3] = c[0][3] << 16 | c[1][3] << 8 | c[2][3];
++}
++
++/* The colour description of the bit stream: the source's own for YUV, what
++ * the conversion makes of an RGB source. */
++static void rkvenc_stream_colorimetry(struct rkvenc_ctx *ctx,
++				      struct v4l2_pix_format_mplane *pix)
++{
++	bool bt709, full;
++
++	pix->xfer_func = V4L2_XFER_FUNC_DEFAULT;
++	pix->ycbcr_enc = V4L2_YCBCR_ENC_DEFAULT;
++	pix->quantization = V4L2_QUANTIZATION_DEFAULT;
++	if (!ctx->src.fmt || !ctx->src.fmt->rgb) {
++		pix->colorspace = ctx->src.pix.colorspace;
++		return;
++	}
++
++	rkvenc_csc_params(&ctx->src.pix, &bt709, &full);
++	pix->colorspace = bt709 ? V4L2_COLORSPACE_REC709 : V4L2_COLORSPACE_470_SYSTEM_M;
++	pix->quantization = full ? V4L2_QUANTIZATION_FULL_RANGE :
++				   V4L2_QUANTIZATION_LIM_RANGE;
++}
++
++/* ---- formats ---- */
++
++static void rkvenc_try_fmt_src(struct v4l2_format *f)
++{
++	struct v4l2_pix_format_mplane *pix = &f->fmt.pix_mp;
++	const struct rkvenc_format *fmt = find_format(pix->pixelformat);
++	unsigned int i, min_bpl;
++
++	if (!fmt)
++		fmt = &formats[0];
++	pix->pixelformat = fmt->fourcc;
++	v4l2_apply_frmsize_constraints(&pix->width, &pix->height, &frmsize);
++	pix->field = V4L2_FIELD_NONE;
++	pix->num_planes = fmt->num_planes;
++	pix->flags = 0;
++
++	min_bpl = fmt->bytes_per_pixel * pix->width;
++	for (i = 0; i < pix->num_planes; i++) {
++		struct v4l2_plane_pix_format *plane = &pix->plane_fmt[i];
++
++		/* Any stride is fine as long as it holds a row. */
++		plane->bytesperline = max_t(u32, plane->bytesperline, min_bpl);
++		/* NV12M: the chroma plane has half the rows of the luma plane. */
++		plane->sizeimage = plane->bytesperline * pix->height /
++				   ((fmt->num_planes == 2 && i == 1) ? 2 : 1);
++		memset(plane->reserved, 0, sizeof(plane->reserved));
++	}
++	/* NV12: the chroma follows the luma in the one plane. */
++	if (!fmt->rgb && pix->num_planes == 1)
++		pix->plane_fmt[0].sizeimage += pix->plane_fmt[0].sizeimage / 2;
++	memset(pix->reserved, 0, sizeof(pix->reserved));
++	if (!pix->colorspace)
++		pix->colorspace = fmt->rgb ? V4L2_COLORSPACE_SRGB :
++					     V4L2_COLORSPACE_REC709;
++}
++
++static void rkvenc_try_fmt_dst(struct rkvenc_ctx *ctx, struct v4l2_format *f)
++{
++	struct v4l2_pix_format_mplane *pix = &f->fmt.pix_mp;
++
++	/* H.265 stays what it is; anything else is H.264. */
++	if (pix->pixelformat != V4L2_PIX_FMT_HEVC)
++		pix->pixelformat = V4L2_PIX_FMT_H264;
++	pix->width = ctx->src.pix.width;
++	pix->height = ctx->src.pix.height;
++	pix->field = V4L2_FIELD_NONE;
++	pix->num_planes = 1;
++	pix->flags = 0;
++	pix->plane_fmt[0].bytesperline = 0;
++	/* The bit stream needs room for a whole picture at least. */
++	pix->plane_fmt[0].sizeimage = max_t(u32, pix->plane_fmt[0].sizeimage,
++					     clamp_t(u32, pix->width * pix->height,
++						     SZ_128K, SZ_8M));
++	memset(pix->plane_fmt[0].reserved, 0, sizeof(pix->plane_fmt[0].reserved));
++	memset(pix->reserved, 0, sizeof(pix->reserved));
++	rkvenc_stream_colorimetry(ctx, pix);
++}
++
++static int rkvenc_g_parm(struct file *file, void *priv,
++			 struct v4l2_streamparm *parm)
++{
++	struct rkvenc_ctx *ctx = fh_to_ctx(file->private_data);
++
++	if (parm->type != V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE)
++		return -EINVAL;
++
++	memset(&parm->parm, 0, sizeof(parm->parm));
++	parm->parm.output.capability = V4L2_CAP_TIMEPERFRAME;
++	parm->parm.output.timeperframe = ctx->src.timeperframe;
++
++	return 0;
++}
++
++/* The interval of the source pictures, which tells the rate control how
++ * many bits a frame gets. */
++static int rkvenc_s_parm(struct file *file, void *priv,
++			 struct v4l2_streamparm *parm)
++{
++	struct rkvenc_ctx *ctx = fh_to_ctx(file->private_data);
++	struct v4l2_fract *tpf;
++	unsigned long flags;
++
++	if (parm->type != V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE)
++		return -EINVAL;
++
++	tpf = &parm->parm.output.timeperframe;
++	if (!tpf->numerator || !tpf->denominator) {
++		tpf->numerator = 1;
++		tpf->denominator = 30;
++	}
++	/* The rate control reads it for every frame, also while streaming. */
++	spin_lock_irqsave(&ctx->rkvenc->lock, flags);
++	ctx->src.timeperframe = *tpf;
++	spin_unlock_irqrestore(&ctx->rkvenc->lock, flags);
++
++	return rkvenc_g_parm(file, priv, parm);
++}
++
++static int rkvenc_querycap(struct file *file, void *priv,
++			   struct v4l2_capability *cap)
++{
++	struct rkvenc_video *video = file_to_video(file);
++
++	strscpy(cap->driver, RKVENC_NAME, sizeof(cap->driver));
++	strscpy(cap->card, "Rockchip RK3588 video encoder", sizeof(cap->card));
++	snprintf(cap->bus_info, sizeof(cap->bus_info), "platform:%s",
++		 dev_name(video->rkvenc->dev));
++
++	return 0;
++}
++
++static int rkvenc_enum_fmt(struct file *file, void *priv,
++			   struct v4l2_fmtdesc *f)
++{
++	if (f->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE) {
++		if (f->index >= ARRAY_SIZE(formats))
++			return -EINVAL;
++		f->pixelformat = formats[f->index].fourcc;
++	} else if (f->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE) {
++		if (f->index > 1)
++			return -EINVAL;
++		f->pixelformat = f->index ? V4L2_PIX_FMT_HEVC : V4L2_PIX_FMT_H264;
++	} else {
++		return -EINVAL;
++	}
++	f->flags = 0;
++	memset(f->reserved, 0, sizeof(f->reserved));
++
++	return 0;
++}
++
++static int rkvenc_enum_framesizes(struct file *file, void *priv,
++				  struct v4l2_frmsizeenum *fsize)
++{
++	if (fsize->index)
++		return -EINVAL;
++	if (fsize->pixel_format != V4L2_PIX_FMT_H264 &&
++	    fsize->pixel_format != V4L2_PIX_FMT_HEVC &&
++	    !find_format(fsize->pixel_format))
++		return -EINVAL;
++
++	fsize->type = V4L2_FRMSIZE_TYPE_STEPWISE;
++	fsize->stepwise = frmsize;
++	memset(fsize->reserved, 0, sizeof(fsize->reserved));
++
++	return 0;
++}
++
++static int rkvenc_g_fmt(struct file *file, void *priv, struct v4l2_format *f)
++{
++	struct rkvenc_ctx *ctx = fh_to_ctx(file->private_data);
++
++	if (f->type != V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE &&
++	    f->type != V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE)
++		return -EINVAL;
++
++	f->fmt.pix_mp = type_to_q_data(ctx, f->type)->pix;
++
++	return 0;
++}
++
++static int rkvenc_try_fmt(struct file *file, void *priv, struct v4l2_format *f)
++{
++	struct rkvenc_ctx *ctx = fh_to_ctx(file->private_data);
++
++	if (f->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE)
++		rkvenc_try_fmt_src(f);
++	else if (f->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE)
++		rkvenc_try_fmt_dst(ctx, f);
++	else
++		return -EINVAL;
++
++	return 0;
++}
++
++static int rkvenc_s_fmt(struct file *file, void *priv, struct v4l2_format *f)
++{
++	struct rkvenc_ctx *ctx = fh_to_ctx(file->private_data);
++	struct v4l2_m2m_ctx *m2m_ctx = ctx->fh.m2m_ctx;
++	struct v4l2_format capture = { };
++
++	if (f->type != V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE &&
++	    f->type != V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE)
++		return -EINVAL;
++
++	if (vb2_is_busy(v4l2_m2m_get_vq(m2m_ctx, f->type)))
++		return -EBUSY;
++
++	if (f->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE) {
++		if (!find_format(f->fmt.pix_mp.pixelformat))
++			return -EINVAL;
++		rkvenc_try_fmt_src(f);
++		ctx->src.pix = f->fmt.pix_mp;
++		ctx->src.fmt = find_format(f->fmt.pix_mp.pixelformat);
++		/* The bit stream follows the source, and its buffer size
++		 * starts over with the source size; its codec is the one
++		 * agreed on the capture queue. */
++		capture.fmt.pix_mp.pixelformat = ctx->dst.pix.pixelformat;
++		rkvenc_try_fmt_dst(ctx, &capture);
++		ctx->dst.pix = capture.fmt.pix_mp;
++
++		return 0;
++	}
++
++	if (f->fmt.pix_mp.pixelformat != V4L2_PIX_FMT_H264 &&
++	    f->fmt.pix_mp.pixelformat != V4L2_PIX_FMT_HEVC)
++		return -EINVAL;
++	rkvenc_try_fmt_dst(ctx, f);
++	ctx->dst.pix = f->fmt.pix_mp;
++
++	return 0;
++}
++
++/* ---- the buffers of the core ---- */
++
++static void rkvenc_free_buffers(struct rkvenc_ctx *ctx)
++{
++	struct rkvenc_dev *rkvenc = ctx->rkvenc;
++	unsigned int i;
++
++	for (i = 0; i < 2; i++) {
++		if (ctx->rec[i].vaddr)
++			dma_free_coherent(rkvenc->dev, ctx->rec[i].size,
++					  ctx->rec[i].vaddr, ctx->rec[i].dma);
++		if (ctx->dsp[i].vaddr)
++			dma_free_coherent(rkvenc->dev, ctx->dsp[i].size,
++					  ctx->dsp[i].vaddr, ctx->dsp[i].dma);
++		ctx->rec[i].vaddr = NULL;
++		ctx->rec[i].size = 0;
++		ctx->dsp[i].vaddr = NULL;
++		ctx->dsp[i].size = 0;
++	}
++}
++
++/* Two reconstruction pictures and their down-sampled pictures for the
++ * source size, as large as the TRM says they have to be. The reconstruction
++ * is compressed, a header part and a body part in 4K units; the down-sampled
++ * picture, for the coarse motion estimation, is in 1K units. */
++static int rkvenc_alloc_buffers(struct rkvenc_ctx *ctx)
++{
++	struct rkvenc_dev *rkvenc = ctx->rkvenc;
++	/* The picture in units of 8 pixels, rounded up to macroblocks, and in
++	 * coding tree blocks with one row more. */
++	unsigned int wd8 = ALIGN(ctx->src.pix.width, 16) / 8;
++	unsigned int hd8 = ALIGN(ctx->src.pix.height, 16) / 8;
++	unsigned int ctus = ALIGN(ctx->src.pix.width, 64) / 64 *
++			    (ALIGN(ctx->src.pix.height, 64) / 64 + 1);
++	unsigned int i;
++	/* H.264 needs the sizes the TRM gives, H.265 those the vendor does
++	 * (per coding tree block: 64 bytes of header, 6144 of compressed
++	 * reconstruction, 256 down-sampled); a buffer holds both. */
++	size_t header = max(ALIGN((((wd8 + 1) / 2) * (hd8 * 2) + 15) / 16 * 16, 8192),
++			    ALIGN(ctus * 64, 8192));
++	size_t rec = header + max(ALIGN((wd8 + 1) / 2 * hd8 * 2 * 96, 4096),
++				  ALIGN(ctus * 6144, 4096));
++	size_t dsp = max(ALIGN((wd8 + 7) / 8 * (hd8 + 1) / 2 * 64, 8192),
++			 ALIGN(ctus * 256, 8192));
++
++	if (ctx->rec[0].size == rec && ctx->dsp[0].size == dsp)
++		return 0;
++
++	rkvenc_free_buffers(ctx);
++
++	for (i = 0; i < 2; i++) {
++		ctx->rec[i].vaddr = dma_alloc_coherent(rkvenc->dev, rec,
++						       &ctx->rec[i].dma, GFP_KERNEL);
++		ctx->dsp[i].vaddr = dma_alloc_coherent(rkvenc->dev, dsp,
++						       &ctx->dsp[i].dma, GFP_KERNEL);
++		if (!ctx->rec[i].vaddr || !ctx->dsp[i].vaddr) {
++			rkvenc_free_buffers(ctx);
++			return -ENOMEM;
++		}
++		ctx->rec[i].size = rec;
++		ctx->dsp[i].size = dsp;
++	}
++	ctx->rec_header = header;
++
++	return 0;
++}
++
++/* ---- rate control ---- */
++
++/* level_idc of the values of V4L2_CID_MPEG_VIDEO_H264_LEVEL. */
++static const u8 h264_level_idc[] = {
++	[V4L2_MPEG_VIDEO_H264_LEVEL_1_0] = 10,
++	[V4L2_MPEG_VIDEO_H264_LEVEL_1B] = 9,
++	[V4L2_MPEG_VIDEO_H264_LEVEL_1_1] = 11,
++	[V4L2_MPEG_VIDEO_H264_LEVEL_1_2] = 12,
++	[V4L2_MPEG_VIDEO_H264_LEVEL_1_3] = 13,
++	[V4L2_MPEG_VIDEO_H264_LEVEL_2_0] = 20,
++	[V4L2_MPEG_VIDEO_H264_LEVEL_2_1] = 21,
++	[V4L2_MPEG_VIDEO_H264_LEVEL_2_2] = 22,
++	[V4L2_MPEG_VIDEO_H264_LEVEL_3_0] = 30,
++	[V4L2_MPEG_VIDEO_H264_LEVEL_3_1] = 31,
++	[V4L2_MPEG_VIDEO_H264_LEVEL_3_2] = 32,
++	[V4L2_MPEG_VIDEO_H264_LEVEL_4_0] = 40,
++	[V4L2_MPEG_VIDEO_H264_LEVEL_4_1] = 41,
++	[V4L2_MPEG_VIDEO_H264_LEVEL_4_2] = 42,
++	[V4L2_MPEG_VIDEO_H264_LEVEL_5_0] = 50,
++	[V4L2_MPEG_VIDEO_H264_LEVEL_5_1] = 51,
++	[V4L2_MPEG_VIDEO_H264_LEVEL_5_2] = 52,
++	[V4L2_MPEG_VIDEO_H264_LEVEL_6_0] = 60,
++	[V4L2_MPEG_VIDEO_H264_LEVEL_6_1] = 61,
++	[V4L2_MPEG_VIDEO_H264_LEVEL_6_2] = 62,
++};
++
++/* level_idc of the values of V4L2_CID_MPEG_VIDEO_HEVC_LEVEL. */
++static const u8 hevc_level_idc[] = {
++	[V4L2_MPEG_VIDEO_HEVC_LEVEL_1] = 30,
++	[V4L2_MPEG_VIDEO_HEVC_LEVEL_2] = 60,
++	[V4L2_MPEG_VIDEO_HEVC_LEVEL_2_1] = 63,
++	[V4L2_MPEG_VIDEO_HEVC_LEVEL_3] = 90,
++	[V4L2_MPEG_VIDEO_HEVC_LEVEL_3_1] = 93,
++	[V4L2_MPEG_VIDEO_HEVC_LEVEL_4] = 120,
++	[V4L2_MPEG_VIDEO_HEVC_LEVEL_4_1] = 123,
++	[V4L2_MPEG_VIDEO_HEVC_LEVEL_5] = 150,
++	[V4L2_MPEG_VIDEO_HEVC_LEVEL_5_1] = 153,
++	[V4L2_MPEG_VIDEO_HEVC_LEVEL_5_2] = 156,
++	[V4L2_MPEG_VIDEO_HEVC_LEVEL_6] = 180,
++	[V4L2_MPEG_VIDEO_HEVC_LEVEL_6_1] = 183,
++	[V4L2_MPEG_VIDEO_HEVC_LEVEL_6_2] = 186,
++};
++
++/* The frame interval of the source, which may change while streaming. */
++static struct v4l2_fract rkvenc_frame_interval(struct rkvenc_ctx *ctx)
++{
++	struct v4l2_fract tpf;
++	unsigned long flags;
++
++	spin_lock_irqsave(&ctx->rkvenc->lock, flags);
++	tpf = ctx->src.timeperframe;
++	spin_unlock_irqrestore(&ctx->rkvenc->lock, flags);
++
++	return tpf;
++}
++
++/* The bits a frame gets: the bit rate over the frame interval. */
++static s64 rkvenc_bits_per_frame(struct rkvenc_ctx *ctx)
++{
++	struct v4l2_fract tpf = rkvenc_frame_interval(ctx);
++	s64 bits = ctx->bitrate->val;
++
++	if (!tpf.numerator || !tpf.denominator)
++		return div64_s64(bits, 30);
++
++	return div64_s64(bits * tpf.numerator, tpf.denominator);
++}
++
++#define RKVENC_RC_MIN_QP	10
++#define RKVENC_RC_MAX_QP	51
++
++/* The bits per pixel, in 2^-20, at which the core codes at a QP under rate
++ * control: about 0.15 bits per pixel at QP 26 and half as many every six QP
++ * (measured with a detailed 720p sequence); index QP - RKVENC_RC_MIN_QP. */
++static const u32 rkvenc_rc_bits_per_pixel[] = {
++	998706, 889746, 792674, 706192, 629146, 560505,
++	499353, 444873, 396337, 353096, 314573, 280253,
++	249677, 222437, 198168, 176548, 157286, 140126,
++	124838, 111218, 99084, 88274, 78643, 70063,
++	62419, 55609, 49542, 44137, 39322, 35032,
++	31210, 27805, 24771, 22069, 19661, 17516,
++	15605, 13902, 12386, 11034, 9830, 8758,
++};
++
++/* The QP an inter frame starts with under rate control, in sixteenths: the
++ * one at which the core codes the bits per pixel of the budget; the
++ * controller corrects from there. */
++static s64 rkvenc_rc_initial_qp(struct rkvenc_ctx *ctx)
++{
++	const struct v4l2_pix_format_mplane *pix = &ctx->src.pix;
++	u64 bpp = div64_u64((u64)rkvenc_bits_per_frame(ctx) << 20,
++			    (u64)pix->width * pix->height);
++	unsigned int qp = RKVENC_RC_MIN_QP;
++
++	/* The lowest QP whose bits per pixel the budget provides. */
++	while (qp < RKVENC_RC_MAX_QP &&
++	       rkvenc_rc_bits_per_pixel[qp - RKVENC_RC_MIN_QP] > bpp)
++		qp++;
++
++	return qp * 16;
++}
++
++/* The QP of a frame. Without rate control it is the QP of the control. With
++ * it, the controller keeps the QP of an inter frame and an intra frame keeps
++ * its distance to it, as the two QP controls give it. */
++static u32 rkvenc_frame_qp(struct rkvenc_ctx *ctx, bool intra)
++{
++	int distance = intra ? ctx->i_qp->val - ctx->p_qp->val : 0;
++	s64 qp;
++
++	if (!ctx->rc_enable->val)
++		return clamp(intra ? ctx->i_qp->val : ctx->p_qp->val,
++			     RKVENC_RC_MIN_QP, RKVENC_RC_MAX_QP);
++
++	qp = ctx->rc_qp + distance * 16;
++
++	return clamp_t(s64, (qp + 8) / 16, RKVENC_RC_MIN_QP, RKVENC_RC_MAX_QP);
++}
++
++/* The rate control after a frame: how far the frame was off its budget in
++ * bits (an IDR has the budget of four intervals, since it costs several
++ * frames), smoothed so that one expensive frame does not swing the QP. The
++ * QP moves by the error in intervals of bits, both in sixteenths: a frame
++ * that costs twice its budget raises the QP by one, at most two a frame,
++ * and it keeps moving while the frames stay off their budget. How many bits
++ * a picture costs changes greatly with the QP (near all skipped at one, all
++ * coded a few QP lower), so the QP settles where the frames meet their
++ * budget. CBR corrects twice as fast as VBR. */
++static void rkvenc_rc_update(struct rkvenc_ctx *ctx, size_t len)
++{
++	s64 slot, err, step;
++
++	if (!ctx->rc_enable->val)
++		return;
++
++	slot = max_t(s64, rkvenc_bits_per_frame(ctx), 1);
++	err = (s64)len * 8 - slot * (ctx->frame.intra ? 4 : 1);
++	ctx->rc_error = (ctx->rc_error * 2 + err * 16) / 3;
++	step = ctx->rc_error / slot;
++	if (ctx->bitrate_mode->val == V4L2_MPEG_VIDEO_BITRATE_MODE_CBR)
++		step *= 2;
++	ctx->rc_qp = clamp_t(s64, ctx->rc_qp + clamp_t(s64, step, -2 * 16, 2 * 16),
++			     RKVENC_RC_MIN_QP * 16, RKVENC_RC_MAX_QP * 16);
++}
++
++/* The parameter sets of the stream for the source size, written into the
++ * bit stream buffer. The SPS declares the lowest level that admits the
++ * picture, and under rate control the frame rate and the bit rate too, and
++ * at least the level asked for. */
++static size_t rkvenc_write_headers(struct rkvenc_ctx *ctx,
++				   const struct v4l2_pix_format_mplane *src, void *vaddr)
++{
++	const bool hevc = ctx->dst.pix.pixelformat == V4L2_PIX_FMT_HEVC;
++	struct v4l2_fract tpf = rkvenc_frame_interval(ctx);
++	unsigned int fps = DIV_ROUND_UP(tpf.denominator, tpf.numerator);
++	u32 kbps = ctx->rc_enable->val ? ctx->bitrate->val / 1000 : 0;
++	struct rkvenc_h264_limits h264 = {
++		.min_level = h264_level_idc[ctx->level->val],
++		.mbps = ctx->rc_enable->val ?
++			ALIGN(src->width, 16) / 16 * ALIGN(src->height, 16) / 16 * fps : 0,
++		.kbps = kbps,
++	};
++	struct rkvenc_hevc_limits hevc_limits = {
++		.min_level = hevc_level_idc[ctx->hevc_level->val],
++		.luma_sr = ctx->rc_enable->val ?
++			   (u64)ALIGN(src->width, 8) * ALIGN(src->height, 8) * fps : 0,
++		.kbps = kbps,
++	};
++
++	if (hevc)
++		return rkvenc_hevc_headers(src->width, src->height, &hevc_limits, vaddr);
++	return rkvenc_h264_headers(src->width, src->height, &h264, vaddr);
++}
++
++/* ---- the job ---- */
++
++static void rkvenc_job_error(struct rkvenc_ctx *ctx, int err)
++{
++	dev_err(ctx->rkvenc->dev, "frame %u not encoded: %d\n", ctx->sequence, err);
++	ctx->next_idr = true;
++	v4l2_m2m_buf_done_and_job_finish(ctx->fh.m2m_ctx->m2m_dev, ctx->fh.m2m_ctx,
++					 VB2_BUF_STATE_ERROR);
++}
++
++static void rkvenc_device_run(void *priv)
++{
++	struct rkvenc_ctx *ctx = priv;
++	struct rkvenc_dev *rkvenc = ctx->rkvenc;
++	struct v4l2_m2m_ctx *m2m_ctx = ctx->fh.m2m_ctx;
++	const struct v4l2_pix_format_mplane *src = &ctx->src.pix;
++	const struct rkvenc_format *fmt = ctx->src.fmt;
++	const bool hevc = ctx->dst.pix.pixelformat == V4L2_PIX_FMT_HEVC;
++	struct vb2_v4l2_buffer *src_buf, *dst_buf;
++	struct rkvenc_frame *frame = &ctx->frame;
++	bool key, separate;
++	u32 gop, bpl;
++	void *vaddr;
++	unsigned int i;
++	int ret;
++
++	src_buf = v4l2_m2m_next_src_buf(m2m_ctx);
++	dst_buf = v4l2_m2m_next_dst_buf(m2m_ctx);
++	if (WARN_ON(!src_buf || !dst_buf)) {
++		v4l2_m2m_job_finish(m2m_ctx->m2m_dev, m2m_ctx);
++		return;
++	}
++
++	if (ctx->aborting) {
++		rkvenc_job_error(ctx, -ECANCELED);
++		return;
++	}
++
++	/* The parameter sets open the stream: in a buffer of their own, or
++	 * joined with the first frame and every IDR after it. */
++	separate = ctx->header_mode->val == V4L2_MPEG_VIDEO_HEADER_MODE_SEPARATE;
++	if (ctx->headers_pending && separate) {
++		vaddr = vb2_plane_vaddr(&dst_buf->vb2_buf, 0);
++		if (!vaddr) {
++			rkvenc_job_error(ctx, -EFAULT);
++			return;
++		}
++		vb2_set_plane_payload(&dst_buf->vb2_buf, 0, rkvenc_write_headers(ctx, src, vaddr));
++		v4l2_m2m_buf_copy_metadata(src_buf, dst_buf, false);
++		dst_buf->flags &= ~(V4L2_BUF_FLAG_KEYFRAME | V4L2_BUF_FLAG_PFRAME |
++				    V4L2_BUF_FLAG_BFRAME);
++		dst_buf->flags |= V4L2_BUF_FLAG_KEYFRAME;
++		dst_buf->sequence = ctx->sequence;
++		ctx->headers_pending = false;
++		v4l2_m2m_dst_buf_remove(m2m_ctx);
++		v4l2_m2m_buf_done(dst_buf, VB2_BUF_STATE_DONE);
++
++		/* The source picture stays for the first frame, which goes to
++		 * the next capture buffer; without one the job ends here and
++		 * runs again when a buffer is queued. */
++		dst_buf = v4l2_m2m_next_dst_buf(m2m_ctx);
++		if (!dst_buf) {
++			v4l2_m2m_job_finish(m2m_ctx->m2m_dev, m2m_ctx);
++			return;
++		}
++	}
++
++	gop = ctx->gop_size->val;
++	key = ctx->next_idr || ctx->force_key || gop <= 1 ||
++	      ctx->sequence % gop == 0;
++	ctx->force_key = false;
++
++	memset(frame, 0, sizeof(*frame));
++	frame->width = src->width;
++	frame->height = src->height;
++	frame->intra = key;
++	frame->codec = hevc ? RKVENC_HEVC : RKVENC_H264;
++	/* H.264 counts frame_num in four bits, H.265 the picture order count
++	 * in sixteen. */
++	frame->frame_num = key ? 0 : (ctx->frame_num + 1) &
++					 (hevc ? RKVENC_HEVC_POC_LSB_MAX :
++						 RKVENC_H264_FRAME_NUM_MAX);
++	frame->qp = rkvenc_frame_qp(ctx, key);
++
++	/* The source picture. An imported dmabuf gives the offset of a plane
++	 * within the buffer in data_offset. */
++	for (i = 0; i < fmt->num_planes; i++)
++		frame->src[i] = vb2_dma_contig_plane_dma_addr(&src_buf->vb2_buf, i) +
++				src_buf->vb2_buf.planes[i].data_offset;
++	/* RGB: the core reads the one plane through all three addresses. */
++	if (fmt->rgb)
++		frame->src[1] = frame->src[2] = frame->src[0];
++	bpl = src->plane_fmt[0].bytesperline;
++	/* NV12: the chroma follows the luma in the one plane. */
++	if (!fmt->rgb && fmt->num_planes == 1)
++		frame->src[1] = frame->src[0] + (dma_addr_t)bpl * src->height;
++	frame->stride[0] = bpl;
++	frame->stride[1] = fmt->rgb ? bpl / 2 :
++			   fmt->num_planes == 2 ? src->plane_fmt[1].bytesperline : bpl;
++	frame->src_format = VEPU580_SRC_FORMAT_OUTPUT_420 |
++			    VEPU580_SRC_FORMAT_FULL_RANGE |
++			    FIELD_PREP(VEPU580_SRC_FORMAT_COLOR,
++				       fmt->rgb ? VEPU580_SRC_COLOR_ARGB8888 :
++						  VEPU580_SRC_COLOR_YUV420_SEMIPLANAR) |
++			    fmt->swap;
++	rkvenc_csc_registers(src, frame->csc);
++
++	/* The bit stream, behind the parameter sets if they are joined. */
++	frame->stream = vb2_dma_contig_plane_dma_addr(&dst_buf->vb2_buf, 0);
++	frame->stream_size = vb2_plane_size(&dst_buf->vb2_buf, 0);
++	/* The parameter sets open the stream, and go before every IDR when
++	 * asked for. */
++	if (key && (ctx->headers_pending || ctx->prepend_headers->val)) {
++		vaddr = vb2_plane_vaddr(&dst_buf->vb2_buf, 0);
++		if (!vaddr) {
++			rkvenc_job_error(ctx, -EFAULT);
++			return;
++		}
++		frame->header_len = rkvenc_write_headers(ctx, src, vaddr);
++		ctx->headers_pending = false;
++	}
++
++	/* The reconstruction this frame writes, and the reference a P frame
++	 * reads: the previous frame's. */
++	frame->rec[0].header = ctx->rec[ctx->slot].dma;
++	frame->rec[0].body = frame->rec[0].header + ctx->rec_header;
++	frame->dsp[0] = ctx->dsp[ctx->slot].dma;
++	if (!key) {
++		frame->rec[1].header = ctx->rec[ctx->slot ^ 1].dma;
++		frame->rec[1].body = frame->rec[1].header + ctx->rec_header;
++		frame->dsp[1] = ctx->dsp[ctx->slot ^ 1].dma;
++	}
++
++	/* Every address has to fit the 32 bit registers of the core. */
++	if (frame->src[0] >> 32 || frame->src[1] >> 32 || frame->stream >> 32 ||
++	    frame->rec[0].header >> 32 || frame->rec[1].header >> 32 ||
++	    frame->dsp[0] >> 32 || frame->dsp[1] >> 32) {
++		rkvenc_job_error(ctx, -EIO);
++		return;
++	}
++
++	rkvenc_hw_setup(rkvenc, frame);
++	ret = rkvenc_start(rkvenc, ctx);
++	/* A core left behind by a failed frame (an interrupt condition that
++	 * stayed set) starts over. */
++	if (ret == -EIO && !rkvenc_reset(rkvenc)) {
++		rkvenc_hw_setup(rkvenc, frame);
++		ret = rkvenc_start(rkvenc, ctx);
++	}
++	/* -ECANCELED: the context stopped streaming while the frame was
++	 * prepared, and stop_streaming() finished the job. */
++	if (ret && ret != -ECANCELED)
++		rkvenc_job_error(ctx, ret);
++}
++
++static void rkvenc_frame_done(struct rkvenc_dev *rkvenc, struct rkvenc_ctx *ctx,
++			      u32 status)
++{
++	struct v4l2_m2m_ctx *m2m_ctx = ctx->fh.m2m_ctx;
++	struct vb2_v4l2_buffer *src_buf, *dst_buf;
++	struct rkvenc_frame_result result = { .status = status };
++	enum vb2_buffer_state state = VB2_BUF_STATE_DONE;
++	size_t len;
++
++	rkvenc_hw_result(rkvenc, &result);
++	src_buf = v4l2_m2m_next_src_buf(m2m_ctx);
++	dst_buf = v4l2_m2m_next_dst_buf(m2m_ctx);
++	if (WARN_ON(!src_buf || !dst_buf)) {
++		v4l2_m2m_job_finish(m2m_ctx->m2m_dev, m2m_ctx);
++		return;
++	}
++
++	len = ctx->frame.header_len + result.stream_len;
++	if (status & VEPU580_INT_ERRORS) {
++		dev_err(rkvenc->dev, "frame %u: interrupt status 0x%03x, bus 0x%02x\n",
++			ctx->sequence, status,
++			rkvenc_read(rkvenc, VEPU580_STATUS_BUS) >> 16);
++		state = VB2_BUF_STATE_ERROR;
++	} else if (!result.stream_len || len > vb2_plane_size(&dst_buf->vb2_buf, 0)) {
++		dev_err(rkvenc->dev, "frame %u: %zu bytes of bit stream do not fit\n",
++			ctx->sequence, len);
++		state = VB2_BUF_STATE_ERROR;
++	}
++
++	if (state == VB2_BUF_STATE_DONE) {
++		vb2_set_plane_payload(&dst_buf->vb2_buf, 0, len);
++		v4l2_m2m_buf_copy_metadata(src_buf, dst_buf, false);
++		dst_buf->flags &= ~(V4L2_BUF_FLAG_KEYFRAME | V4L2_BUF_FLAG_PFRAME |
++				    V4L2_BUF_FLAG_BFRAME);
++		dst_buf->flags |= ctx->frame.intra ? V4L2_BUF_FLAG_KEYFRAME :
++						     V4L2_BUF_FLAG_PFRAME;
++		dst_buf->sequence = ctx->sequence;
++		rkvenc_rc_update(ctx, len);
++
++		ctx->frame_num = ctx->frame.frame_num;
++		ctx->slot ^= 1;
++		ctx->sequence++;
++		ctx->next_idr = false;
++	} else {
++		/* The reference chain is broken: the next frame starts over. */
++		ctx->next_idr = true;
++	}
++
++	v4l2_m2m_buf_done_and_job_finish(m2m_ctx->m2m_dev, m2m_ctx, state);
++}
++
++bool rkvenc_ctx_aborting(const struct rkvenc_ctx *ctx)
++{
++	return ctx->aborting;
++}
++
++static void rkvenc_job_abort(void *priv)
++{
++	struct rkvenc_ctx *ctx = priv;
++
++	ctx->aborting = true;
++}
++
++/* ---- queues ---- */
++
++static int rkvenc_queue_setup(struct vb2_queue *q, unsigned int *num_buffers,
++			      unsigned int *num_planes, unsigned int sizes[],
++			      struct device *alloc_devs[])
++{
++	struct rkvenc_ctx *ctx = vb2_get_drv_priv(q);
++	struct rkvenc_q_data *qd = type_to_q_data(ctx, q->type);
++	unsigned int i;
++
++	if (*num_planes) {
++		if (*num_planes != qd->pix.num_planes)
++			return -EINVAL;
++		for (i = 0; i < *num_planes; i++)
++			if (sizes[i] < qd->pix.plane_fmt[i].sizeimage)
++				return -EINVAL;
++
++		return 0;
++	}
++
++	*num_planes = qd->pix.num_planes;
++	for (i = 0; i < *num_planes; i++)
++		sizes[i] = qd->pix.plane_fmt[i].sizeimage;
++
++	return 0;
++}
++
++static int rkvenc_buf_prepare(struct vb2_buffer *vb)
++{
++	struct vb2_v4l2_buffer *vbuf = to_vb2_v4l2_buffer(vb);
++	struct rkvenc_ctx *ctx = vb2_get_drv_priv(vb->vb2_queue);
++	struct rkvenc_q_data *qd = type_to_q_data(ctx, vb->vb2_queue->type);
++	unsigned int i;
++
++	if (qd->fmt) {
++		/* A source holds a whole picture, behind the offset a dmabuf or
++		 * a user pointer gives its plane. */
++		for (i = 0; i < qd->pix.num_planes; i++) {
++			if (vb2_plane_size(vb, i) - vb->planes[i].data_offset <
++			    qd->pix.plane_fmt[i].sizeimage)
++				return -EINVAL;
++			vb2_set_plane_payload(vb, i, qd->pix.plane_fmt[i].sizeimage);
++		}
++	} else {
++		/* The core counts the top of the bit stream buffer in units of
++		 * 128 bytes. */
++		if (vb2_plane_size(vb, 0) < 128 ||
++		    vb2_dma_contig_plane_dma_addr(vb, 0) & 0x7f)
++			return -EINVAL;
++		vb2_set_plane_payload(vb, 0, 0);
++	}
++	vbuf->field = V4L2_FIELD_NONE;
++
++	return 0;
++}
++
++static void rkvenc_buf_queue(struct vb2_buffer *vb)
++{
++	struct vb2_v4l2_buffer *vbuf = to_vb2_v4l2_buffer(vb);
++	struct rkvenc_ctx *ctx = vb2_get_drv_priv(vb->vb2_queue);
++
++	v4l2_m2m_buf_queue(ctx->fh.m2m_ctx, vbuf);
++}
++
++/* The bit of a queue in rkvenc_ctx::pm_queues. */
++static unsigned int queue_bit(struct vb2_queue *q)
++{
++	return BIT(q->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE);
++}
++
++static int rkvenc_start_streaming(struct vb2_queue *q, unsigned int count)
++{
++	struct rkvenc_ctx *ctx = vb2_get_drv_priv(q);
++	struct rkvenc_dev *rkvenc = ctx->rkvenc;
++	struct v4l2_m2m_ctx *m2m_ctx = ctx->fh.m2m_ctx;
++	struct vb2_v4l2_buffer *vbuf;
++	unsigned long flags;
++	unsigned int queue = queue_bit(q);
++	int ret;
++
++	/* The core needs its power domain for as long as the queue streams;
++	 * stop_streaming() releases it. */
++	ret = rkvenc_power_get(rkvenc);
++	if (ret)
++		return ret;
++	ctx->pm_queues |= queue;
++
++	spin_lock_irqsave(&rkvenc->lock, flags);
++	rkvenc->streaming++;
++	spin_unlock_irqrestore(&rkvenc->lock, flags);
++
++	/* The buffers of the core are needed before the first frame, which
++	 * may be queued long after streaming started. */
++	ret = rkvenc_alloc_buffers(ctx);
++	if (ret)
++		goto err;
++
++	/* A stream opens with its parameter sets and an IDR. */
++	ctx->aborting = false;
++	ctx->headers_pending = true;
++	ctx->next_idr = true;
++	ctx->force_key = false;
++	ctx->sequence = 0;
++	ctx->frame_num = 0;
++	ctx->slot = 0;
++	ctx->rc_error = 0;
++	ctx->rc_qp = rkvenc_rc_initial_qp(ctx);
++
++	return 0;
++
++err:
++	while ((vbuf = v4l2_m2m_src_buf_remove(m2m_ctx)))
++		v4l2_m2m_buf_done(vbuf, VB2_BUF_STATE_ERROR);
++	while ((vbuf = v4l2_m2m_dst_buf_remove(m2m_ctx)))
++		v4l2_m2m_buf_done(vbuf, VB2_BUF_STATE_ERROR);
++
++	return ret;
++}
++
++static void rkvenc_stop_streaming(struct vb2_queue *q)
++{
++	struct rkvenc_ctx *ctx = vb2_get_drv_priv(q);
++	struct rkvenc_dev *rkvenc = ctx->rkvenc;
++	struct v4l2_m2m_ctx *m2m_ctx = ctx->fh.m2m_ctx;
++	struct vb2_v4l2_buffer *vbuf;
++	bool running;
++	unsigned int queue = queue_bit(q);
++	unsigned long flags;
++
++	ctx->aborting = true;
++
++	/* A frame of this context in the core is lost; its interrupt, if it
++	 * is still to come, finds no owner then. */
++	spin_lock_irqsave(&rkvenc->lock, flags);
++	running = rkvenc->ctx == ctx;
++	if (running) {
++		rkvenc->ctx = NULL;
++		rkvenc->frame_done = false;
++	}
++	rkvenc->streaming--;
++	spin_unlock_irqrestore(&rkvenc->lock, flags);
++
++	if (running) {
++		v4l2_m2m_buf_done_and_job_finish(m2m_ctx->m2m_dev, m2m_ctx,
++						 VB2_BUF_STATE_ERROR);
++		/* Let the core end the frame before its buffers go away. */
++		if (!wait_event_timeout(rkvenc->wait, rkvenc->frame_done,
++					msecs_to_jiffies(100)))
++			dev_warn(rkvenc->dev, "a stopped frame did not end\n");
++	}
++
++	while ((vbuf = v4l2_m2m_src_buf_remove(m2m_ctx)))
++		v4l2_m2m_buf_done(vbuf, VB2_BUF_STATE_ERROR);
++	while ((vbuf = v4l2_m2m_dst_buf_remove(m2m_ctx)))
++		v4l2_m2m_buf_done(vbuf, VB2_BUF_STATE_ERROR);
++
++	/* The frame in the core had to end first. */
++	if (ctx->pm_queues & queue) {
++		ctx->pm_queues &= ~queue;
++		rkvenc_power_put(rkvenc);
++	}
++}
++
++static const struct vb2_ops rkvenc_qops = {
++	.queue_setup = rkvenc_queue_setup,
++	.buf_prepare = rkvenc_buf_prepare,
++	.buf_queue = rkvenc_buf_queue,
++	.start_streaming = rkvenc_start_streaming,
++	.stop_streaming = rkvenc_stop_streaming,
++	.wait_prepare = vb2_ops_wait_prepare,
++	.wait_finish = vb2_ops_wait_finish,
++};
++
++static int rkvenc_queue_init(void *priv, struct vb2_queue *src_vq,
++			     struct vb2_queue *dst_vq)
++{
++	struct rkvenc_ctx *ctx = priv;
++	struct rkvenc_video *video = ctx->rkvenc->video;
++	int ret;
++
++	src_vq->type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
++	src_vq->io_modes = VB2_MMAP | VB2_USERPTR | VB2_DMABUF;
++	src_vq->drv_priv = ctx;
++	src_vq->buf_struct_size = sizeof(struct v4l2_m2m_buffer);
++	src_vq->ops = &rkvenc_qops;
++	src_vq->mem_ops = &vb2_dma_contig_memops;
++	src_vq->dev = ctx->rkvenc->dev;
++	src_vq->lock = &video->lock;
++	src_vq->timestamp_flags = V4L2_BUF_FLAG_TIMESTAMP_COPY;
++	/* The core is not coherent with the CPU caches: the queues sync them
++	 * when a buffer is queued and when it comes back. */
++	src_vq->non_coherent_mem = true;
++	ret = vb2_queue_init(src_vq);
++	if (ret)
++		return ret;
++
++	dst_vq->type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
++	dst_vq->io_modes = VB2_MMAP | VB2_USERPTR | VB2_DMABUF;
++	dst_vq->drv_priv = ctx;
++	dst_vq->buf_struct_size = sizeof(struct v4l2_m2m_buffer);
++	dst_vq->ops = &rkvenc_qops;
++	dst_vq->mem_ops = &vb2_dma_contig_memops;
++	/* The parameter sets are written to a bit stream buffer by the CPU
++	 * while the core writes the rest: both directions. */
++	dst_vq->dma_dir = DMA_BIDIRECTIONAL;
++	dst_vq->dev = ctx->rkvenc->dev;
++	dst_vq->lock = &video->lock;
++	dst_vq->timestamp_flags = V4L2_BUF_FLAG_TIMESTAMP_COPY;
++	dst_vq->non_coherent_mem = true;
++
++	return vb2_queue_init(dst_vq);
++}
++
++/* ---- controls ---- */
++
++static int rkvenc_s_ctrl(struct v4l2_ctrl *ctrl)
++{
++	struct rkvenc_ctx *ctx = container_of(ctrl->handler, struct rkvenc_ctx,
++					     ctrl_handler);
++
++	/* A button: the next frame is an IDR. The other values are read when
++	 * a frame is prepared. */
++	if (ctrl->id == V4L2_CID_MPEG_VIDEO_FORCE_KEY_FRAME)
++		ctx->force_key = true;
++
++	return 0;
++}
++
++static const struct v4l2_ctrl_ops rkvenc_ctrl_ops = {
++	.s_ctrl = rkvenc_s_ctrl,
++};
++
++/* ---- file operations ---- */
++
++static int rkvenc_open(struct file *file)
++{
++	struct rkvenc_video *video = file_to_video(file);
++	struct rkvenc_ctx *ctx;
++	struct v4l2_format f = { };
++	int ret;
++
++	ctx = kzalloc(sizeof(*ctx), GFP_KERNEL);
++	if (!ctx)
++		return -ENOMEM;
++
++	ctx->rkvenc = video->rkvenc;
++	v4l2_fh_init(&ctx->fh, video_devdata(file));
++	ctx->fh.ctrl_handler = &ctx->ctrl_handler;
++
++	v4l2_ctrl_handler_init(&ctx->ctrl_handler, 12);
++	/* V4L2 has no QP controls for H.265: a stream takes these two whatever
++	 * its codec is. */
++	v4l2_ctrl_new_std(&ctx->ctrl_handler, &rkvenc_ctrl_ops,
++			  V4L2_CID_MPEG_VIDEO_H264_I_FRAME_QP, 10, 51, 1, 26);
++	v4l2_ctrl_new_std(&ctx->ctrl_handler, &rkvenc_ctrl_ops,
++			  V4L2_CID_MPEG_VIDEO_H264_P_FRAME_QP, 10, 51, 1, 28);
++	v4l2_ctrl_new_std(&ctx->ctrl_handler, &rkvenc_ctrl_ops,
++			  V4L2_CID_MPEG_VIDEO_GOP_SIZE, 0, 1 << 30, 1, 30);
++	v4l2_ctrl_new_std_menu(&ctx->ctrl_handler, &rkvenc_ctrl_ops,
++			       V4L2_CID_MPEG_VIDEO_HEADER_MODE,
++			       V4L2_MPEG_VIDEO_HEADER_MODE_JOINED_WITH_1ST_FRAME, 0,
++			       V4L2_MPEG_VIDEO_HEADER_MODE_JOINED_WITH_1ST_FRAME);
++	v4l2_ctrl_new_std(&ctx->ctrl_handler, &rkvenc_ctrl_ops,
++			  V4L2_CID_MPEG_VIDEO_FRAME_RC_ENABLE, 0, 1, 1, 0);
++	v4l2_ctrl_new_std_menu(&ctx->ctrl_handler, &rkvenc_ctrl_ops,
++			       V4L2_CID_MPEG_VIDEO_BITRATE_MODE,
++			       V4L2_MPEG_VIDEO_BITRATE_MODE_CQ, 0,
++			       V4L2_MPEG_VIDEO_BITRATE_MODE_VBR);
++	v4l2_ctrl_new_std(&ctx->ctrl_handler, &rkvenc_ctrl_ops,
++			  V4L2_CID_MPEG_VIDEO_BITRATE, 64000, 1000000000, 1,
++			  10000000);
++	v4l2_ctrl_new_std(&ctx->ctrl_handler, &rkvenc_ctrl_ops,
++			  V4L2_CID_MPEG_VIDEO_FORCE_KEY_FRAME, 0, 1, 1, 0);
++	v4l2_ctrl_new_std(&ctx->ctrl_handler, &rkvenc_ctrl_ops,
++			  V4L2_CID_MPEG_VIDEO_PREPEND_SPSPPS_TO_IDR, 0, 1, 1, 0);
++	/* The SPS declares the lowest level that admits the picture, and the
++	 * frame rate and bit rate under rate control; at least this one. */
++	v4l2_ctrl_new_std_menu(&ctx->ctrl_handler, &rkvenc_ctrl_ops,
++			       V4L2_CID_MPEG_VIDEO_H264_LEVEL,
++			       V4L2_MPEG_VIDEO_H264_LEVEL_6_2, 0,
++			       V4L2_MPEG_VIDEO_H264_LEVEL_1_0);
++	v4l2_ctrl_new_std_menu(&ctx->ctrl_handler, &rkvenc_ctrl_ops,
++			       V4L2_CID_MPEG_VIDEO_HEVC_LEVEL,
++			       V4L2_MPEG_VIDEO_HEVC_LEVEL_6_2, 0,
++			       V4L2_MPEG_VIDEO_HEVC_LEVEL_1);
++	if (ctx->ctrl_handler.error) {
++		ret = ctx->ctrl_handler.error;
++		goto err_ctrl;
++	}
++
++	ctx->i_qp = v4l2_ctrl_find(&ctx->ctrl_handler, V4L2_CID_MPEG_VIDEO_H264_I_FRAME_QP);
++	ctx->p_qp = v4l2_ctrl_find(&ctx->ctrl_handler, V4L2_CID_MPEG_VIDEO_H264_P_FRAME_QP);
++	ctx->gop_size = v4l2_ctrl_find(&ctx->ctrl_handler, V4L2_CID_MPEG_VIDEO_GOP_SIZE);
++	ctx->header_mode = v4l2_ctrl_find(&ctx->ctrl_handler, V4L2_CID_MPEG_VIDEO_HEADER_MODE);
++	ctx->prepend_headers = v4l2_ctrl_find(&ctx->ctrl_handler,
++					      V4L2_CID_MPEG_VIDEO_PREPEND_SPSPPS_TO_IDR);
++	ctx->level = v4l2_ctrl_find(&ctx->ctrl_handler, V4L2_CID_MPEG_VIDEO_H264_LEVEL);
++	ctx->hevc_level = v4l2_ctrl_find(&ctx->ctrl_handler, V4L2_CID_MPEG_VIDEO_HEVC_LEVEL);
++	ctx->rc_enable = v4l2_ctrl_find(&ctx->ctrl_handler, V4L2_CID_MPEG_VIDEO_FRAME_RC_ENABLE);
++	ctx->bitrate = v4l2_ctrl_find(&ctx->ctrl_handler, V4L2_CID_MPEG_VIDEO_BITRATE);
++	ctx->bitrate_mode = v4l2_ctrl_find(&ctx->ctrl_handler, V4L2_CID_MPEG_VIDEO_BITRATE_MODE);
++
++	/* NV12M of 640x360 at 30 frames a second until told otherwise. */
++	f.type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
++	f.fmt.pix_mp.pixelformat = formats[0].fourcc;
++	f.fmt.pix_mp.width = 640;
++	f.fmt.pix_mp.height = 360;
++	rkvenc_try_fmt_src(&f);
++	ctx->src.pix = f.fmt.pix_mp;
++	ctx->src.fmt = &formats[0];
++	ctx->src.timeperframe = (struct v4l2_fract){ 1, 30 };
++	rkvenc_try_fmt_dst(ctx, &f);
++	ctx->dst.pix = f.fmt.pix_mp;
++
++	ctx->fh.m2m_ctx = v4l2_m2m_ctx_init(video->m2m_dev, ctx, rkvenc_queue_init);
++	if (IS_ERR(ctx->fh.m2m_ctx)) {
++		ret = PTR_ERR(ctx->fh.m2m_ctx);
++		goto err_ctrl;
++	}
++
++	v4l2_fh_add(&ctx->fh, file);
++
++	return 0;
++
++err_ctrl:
++	v4l2_ctrl_handler_free(&ctx->ctrl_handler);
++	v4l2_fh_exit(&ctx->fh);
++	kfree(ctx);
++
++	return ret;
++}
++
++static int rkvenc_release(struct file *file)
++{
++	struct rkvenc_ctx *ctx = fh_to_ctx(file->private_data);
++
++	v4l2_m2m_ctx_release(ctx->fh.m2m_ctx);
++	v4l2_ctrl_handler_free(&ctx->ctrl_handler);
++	rkvenc_free_buffers(ctx);
++	v4l2_fh_del(&ctx->fh, file);
++	v4l2_fh_exit(&ctx->fh);
++	kfree(ctx);
++
++	return 0;
++}
++
++static const struct v4l2_file_operations rkvenc_fops = {
++	.owner = THIS_MODULE,
++	.open = rkvenc_open,
++	.release = rkvenc_release,
++	.poll = v4l2_m2m_fop_poll,
++	.unlocked_ioctl = video_ioctl2,
++	.mmap = v4l2_m2m_fop_mmap,
++};
++
++static const struct v4l2_ioctl_ops rkvenc_ioctl_ops = {
++	.vidioc_querycap = rkvenc_querycap,
++
++	.vidioc_enum_fmt_vid_cap = rkvenc_enum_fmt,
++	.vidioc_enum_fmt_vid_out = rkvenc_enum_fmt,
++	.vidioc_g_fmt_vid_cap_mplane = rkvenc_g_fmt,
++	.vidioc_g_fmt_vid_out_mplane = rkvenc_g_fmt,
++	.vidioc_try_fmt_vid_cap_mplane = rkvenc_try_fmt,
++	.vidioc_try_fmt_vid_out_mplane = rkvenc_try_fmt,
++	.vidioc_s_fmt_vid_cap_mplane = rkvenc_s_fmt,
++	.vidioc_s_fmt_vid_out_mplane = rkvenc_s_fmt,
++	.vidioc_enum_framesizes = rkvenc_enum_framesizes,
++	.vidioc_g_parm = rkvenc_g_parm,
++	.vidioc_s_parm = rkvenc_s_parm,
++
++	.vidioc_reqbufs = v4l2_m2m_ioctl_reqbufs,
++	.vidioc_querybuf = v4l2_m2m_ioctl_querybuf,
++	.vidioc_qbuf = v4l2_m2m_ioctl_qbuf,
++	.vidioc_dqbuf = v4l2_m2m_ioctl_dqbuf,
++	.vidioc_prepare_buf = v4l2_m2m_ioctl_prepare_buf,
++	.vidioc_create_bufs = v4l2_m2m_ioctl_create_bufs,
++	.vidioc_expbuf = v4l2_m2m_ioctl_expbuf,
++	.vidioc_streamon = v4l2_m2m_ioctl_streamon,
++	.vidioc_streamoff = v4l2_m2m_ioctl_streamoff,
++
++	.vidioc_encoder_cmd = v4l2_m2m_ioctl_encoder_cmd,
++	.vidioc_try_encoder_cmd = v4l2_m2m_ioctl_try_encoder_cmd,
++
++	.vidioc_subscribe_event = v4l2_ctrl_subscribe_event,
++	.vidioc_unsubscribe_event = v4l2_event_unsubscribe,
++};
++
++static const struct v4l2_m2m_ops rkvenc_m2m_ops = {
++	.device_run = rkvenc_device_run,
++	.job_abort = rkvenc_job_abort,
++};
++
++static const struct video_device rkvenc_vfd_template = {
++	.name = RKVENC_NAME,
++	.fops = &rkvenc_fops,
++	.ioctl_ops = &rkvenc_ioctl_ops,
++	.device_caps = V4L2_CAP_VIDEO_M2M_MPLANE | V4L2_CAP_STREAMING,
++	.vfl_dir = VFL_DIR_M2M,
++	.release = video_device_release_empty,
++};
++
++/* ---- the device ---- */
++
++int rkvenc_video_init(struct rkvenc_dev *rkvenc)
++{
++	struct rkvenc_video *video;
++	int ret;
++
++	video = devm_kzalloc(rkvenc->dev, sizeof(*video), GFP_KERNEL);
++	if (!video)
++		return -ENOMEM;
++
++	video->rkvenc = rkvenc;
++	mutex_init(&video->lock);
++
++	ret = v4l2_device_register(rkvenc->dev, &video->v4l2_dev);
++	if (ret)
++		return ret;
++
++	video->m2m_dev = v4l2_m2m_init(&rkvenc_m2m_ops);
++	if (IS_ERR(video->m2m_dev)) {
++		ret = PTR_ERR(video->m2m_dev);
++		goto err_v4l2_dev;
++	}
++
++	video->vfd = rkvenc_vfd_template;
++	video->vfd.lock = &video->lock;
++	video->vfd.v4l2_dev = &video->v4l2_dev;
++	video_set_drvdata(&video->vfd, video);
++
++	ret = video_register_device(&video->vfd, VFL_TYPE_VIDEO, -1);
++	if (ret)
++		goto err_m2m;
++
++	rkvenc->video = video;
++	rkvenc->frame_done_cb = rkvenc_frame_done;
++	dev_info(rkvenc->dev, "device node %s\n", video_device_node_name(&video->vfd));
++
++	return 0;
++
++err_m2m:
++	v4l2_m2m_release(video->m2m_dev);
++err_v4l2_dev:
++	v4l2_device_unregister(&video->v4l2_dev);
++
++	return ret;
++}
++
++void rkvenc_video_exit(struct rkvenc_dev *rkvenc)
++{
++	struct rkvenc_video *video = rkvenc->video;
++
++	rkvenc->frame_done_cb = NULL;
++	rkvenc->video = NULL;
++	video_unregister_device(&video->vfd);
++	v4l2_m2m_release(video->m2m_dev);
++	v4l2_device_unregister(&video->v4l2_dev);
++}
++++ b/Documentation/devicetree/bindings/media/rockchip,rk3588-rkvenc.yaml
+@@ -0,0 +1,112 @@
++# SPDX-License-Identifier: (GPL-2.0 OR BSD-2-Clause)
++%YAML 1.2
++---
++$id: http://devicetree.org/schemas/media/rockchip,rk3588-rkvenc.yaml#
++$schema: http://devicetree.org/meta-schemas/core.yaml#
++
++title: Rockchip RK3588 H.264/H.265 Video Encoder (VEPU580)
++
++maintainers:
++  - The LineageOS Project <dev@lineageos.org>
++
++description: |-
++  The RK3588 SoC has two cores of the VEPU580 video encoder, each encoding
++  H.264 or HEVC. The RK3588 TRM describes the registers in chapter 5 "VPU".
++  Each core has an IOMMU with two register banks, one per AXI port, which the
++  rockchip-iommu driver drives as one translation.
++
++properties:
++  compatible:
++    const: rockchip,rk3588-rkvenc
++
++  reg:
++    maxItems: 1
++
++  interrupts:
++    maxItems: 1
++
++  clocks:
++    items:
++      - description: The encoder AXI interface clock
++      - description: The encoder AHB interface clock
++      - description: The encoder core clock
++
++  clock-names:
++    items:
++      - const: axi
++      - const: ahb
++      - const: core
++
++  assigned-clocks: true
++  assigned-clock-rates: true
++
++  resets:
++    items:
++      - description: The encoder AXI interface reset
++      - description: The encoder AHB interface reset
++      - description: The encoder core reset
++
++  reset-names:
++    items:
++      - const: axi
++      - const: ahb
++      - const: core
++
++  power-domains:
++    maxItems: 1
++
++  iommus:
++    maxItems: 1
++
++required:
++  - compatible
++  - reg
++  - interrupts
++  - clocks
++  - clock-names
++  - resets
++  - reset-names
++  - power-domains
++  - iommus
++
++additionalProperties: false
++
++examples:
++  - |
++    #include <dt-bindings/clock/rockchip,rk3588-cru.h>
++    #include <dt-bindings/interrupt-controller/arm-gic.h>
++    #include <dt-bindings/power/rk3588-power.h>
++    #include <dt-bindings/reset/rockchip,rk3588-cru.h>
++
++    soc {
++      #address-cells = <2>;
++      #size-cells = <2>;
++
++      video-codec@fdbd0000 {
++        compatible = "rockchip,rk3588-rkvenc";
++        reg = <0x0 0xfdbd0000 0x0 0x6000>;
++        interrupts = <GIC_SPI 101 IRQ_TYPE_LEVEL_HIGH 0>;
++        clocks = <&cru ACLK_RKVENC0>, <&cru HCLK_RKVENC0>,
++                 <&cru CLK_RKVENC0_CORE>;
++        clock-names = "axi", "ahb", "core";
++        assigned-clocks = <&cru ACLK_RKVENC0>, <&cru CLK_RKVENC0_CORE>;
++        assigned-clock-rates = <600000000>, <800000000>;
++        iommus = <&iommu0>;
++        power-domains = <&power RK3588_PD_VENC0>;
++        resets = <&cru SRST_A_RKVENC0>, <&cru SRST_H_RKVENC0>,
++                 <&cru SRST_RKVENC0_CORE>;
++        reset-names = "axi", "ahb", "core";
++      };
++
++      iommu0: iommu@fdbdf000 {
++        compatible = "rockchip,rk3588-iommu", "rockchip,rk3568-iommu";
++        reg = <0x0 0xfdbdf000 0x0 0x40>, <0x0 0xfdbdf040 0x0 0x40>;
++        interrupts = <GIC_SPI 99 IRQ_TYPE_LEVEL_HIGH 0>,
++                     <GIC_SPI 100 IRQ_TYPE_LEVEL_HIGH 0>;
++        clocks = <&cru ACLK_RKVENC0>, <&cru HCLK_RKVENC0>;
++        clock-names = "aclk", "iface";
++        power-domains = <&power RK3588_PD_VENC0>;
++        rockchip,disable-mmu-reset;
++        #iommu-cells = <0>;
++      };
++    };

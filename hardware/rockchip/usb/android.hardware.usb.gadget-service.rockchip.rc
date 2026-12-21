@@ -1,0 +1,5 @@
+service vendor.usb_gadget_default /vendor/bin/hw/android.hardware.usb.gadget-service.rockchip
+    class hal
+    user system
+    # mtp: to watch the MTP server's FunctionFS endpoints
+    group system mtp usb

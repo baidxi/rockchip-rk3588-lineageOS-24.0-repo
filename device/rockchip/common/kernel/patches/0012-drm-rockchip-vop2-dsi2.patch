@@ -1,0 +1,270 @@
+From: LineageOS Rockchip port
+Subject: [PATCH] drm: rockchip/synopsys: DW-MIPI-DSI2 and VOP2 fixes for RK3588
+
+Board bring-up fixes for the VOP2 -> Samsung DCPHY -> DW-MIPI-DSI2 ->
+panel path of the Fily 8 Pro:
+
+ - report the per-lane PHY rate in kHz instead of MHz so the DSI timing
+   calculations keep the fractional part of the lane rate,
+ - target a 10 MHz escape clock (like Rockchip's BSP) instead of the 20
+   MHz limit,
+ - the VOP2 register/h clock setup needed by the 1200x1920 panel.
+---
+--- a/include/drm/bridge/dw_mipi_dsi2.h
++++ b/include/drm/bridge/dw_mipi_dsi2.h
+@@ -44,11 +44,16 @@
+ 	void (*power_on)(void *priv_data);
+ 	void (*power_off)(void *priv_data);
+ 	void (*get_interface)(void *priv_data, struct dw_mipi_dsi2_phy_iface *iface);
++	/*
++	 * Reports the per-lane high speed rate that the PHY will really
++	 * generate, in kHz (not MHz: the DSI timing depends on the exact
++	 * PHY clock, see the note in dw_mipi_dsi2_get_lane_mbps()).
++	 */
+ 	int (*get_lane_mbps)(void *priv_data,
+ 			     const struct drm_display_mode *mode,
+ 			     unsigned long mode_flags, u32 lanes, u32 format,
+-			     unsigned int *lane_mbps);
+-	int (*get_timing)(void *priv_data, unsigned int lane_mbps,
++			     unsigned int *lane_khz);
++	int (*get_timing)(void *priv_data, unsigned int lane_khz,
+ 			  struct dw_mipi_dsi2_phy_timing *timing);
+ 	int (*get_esc_clk_rate)(void *priv_data, unsigned int *esc_clk_rate);
+ };
+--- a/drivers/gpu/drm/bridge/synopsys/dw-mipi-dsi2.c
++++ b/drivers/gpu/drm/bridge/synopsys/dw-mipi-dsi2.c
+@@ -198,7 +198,7 @@
+ 	struct clk *pclk;
+ 	struct clk *sys_clk;
+ 
+-	unsigned int lane_mbps; /* per lane */
++	unsigned int lane_khz; /* per lane, kHz */
+ 	u32 channel;
+ 	u32 lanes;
+ 	u32 format;
+@@ -310,9 +310,12 @@
+ 	 */
+ 	val |= NON_CONTINUOUS_CLK;
+ 
+-	/* The maximum value of the escape clock frequency is 20MHz */
++	/*
++	 * The escape clock ranges from 1MHz to 20MHz.  Target 10MHz like the
++	 * Rockchip BSP does instead of running at the 20MHz limit.
++	 */
+ 	sys_clk = clk_get_rate(dsi2->sys_clk) / USEC_PER_SEC;
+-	esc_clk_div = DIV_ROUND_UP(sys_clk, 20 * 2);
++	esc_clk_div = DIV_ROUND_UP(sys_clk, 10 * 2);
+ 	val |= PHY_LPTX_CLK_DIV(esc_clk_div);
+ 
+ 	regmap_write(dsi2->regmap, DSI2_PHY_CLK_CFG, val);
+@@ -330,7 +333,7 @@
+ 	 * data rate; In CPHY mode, the phy_hstx_clk is exactly 1/7 the trio
+ 	 * high speed symbol rate.
+ 	 */
+-	phy_hsclk = DIV_ROUND_CLOSEST_ULL(dsi2->lane_mbps * USEC_PER_SEC, 16);
++	phy_hsclk = DIV_ROUND_CLOSEST_ULL(dsi2->lane_khz * MSEC_PER_SEC, 16);
+ 
+ 	/* IPI_RATIO_MAN_CFG = PHY_HSTX_CLK / IPI_CLK */
+ 	pixel_clk = mode->crtc_clock * MSEC_PER_SEC;
+@@ -355,7 +358,7 @@
+ 	int ret;
+ 
+ 	ret = phy_ops->get_timing(dsi2->plat_data->priv_data,
+-				  dsi2->lane_mbps, &timing);
++				  dsi2->lane_khz, &timing);
+ 	if (ret)
+ 		dev_err(dsi2->dev, "Retrieving phy timings failed\n");
+ 
+@@ -477,7 +480,7 @@
+ 
+ 	pixel_clk = mode->crtc_clock * MSEC_PER_SEC;
+ 
+-	phy_hs_clk = DIV_ROUND_CLOSEST_ULL(dsi2->lane_mbps * USEC_PER_SEC, 16);
++	phy_hs_clk = DIV_ROUND_CLOSEST_ULL(dsi2->lane_khz * MSEC_PER_SEC, 16);
+ 
+ 	tmp = hsa * phy_hs_clk;
+ 	hsa_time = DIV_ROUND_CLOSEST_ULL(tmp << 16, pixel_clk);
+@@ -789,7 +792,7 @@
+ 	clk_prepare_enable(dsi2->sys_clk);
+ 
+ 	ret = phy_ops->get_lane_mbps(priv_data, adjusted_mode, dsi2->mode_flags,
+-				     lanes, dsi2->format, &dsi2->lane_mbps);
++				     lanes, dsi2->format, &dsi2->lane_khz);
+ 	if (ret)
+ 		DRM_DEBUG_DRIVER("Phy get_lane_mbps() failed\n");
+ 
+--- a/drivers/gpu/drm/rockchip/dw-mipi-dsi2-rockchip.c
++++ b/drivers/gpu/drm/rockchip/dw-mipi-dsi2-rockchip.c
+@@ -63,7 +63,7 @@
+ 	struct rockchip_encoder encoder;
+ 	struct regmap *regmap;
+ 
+-	unsigned int lane_mbps; /* per lane */
++	unsigned int lane_khz; /* per lane, kHz */
+ 	u32 format;
+ 
+ 	struct regmap *grf_regmap;
+@@ -124,12 +124,12 @@
+ static int
+ dw_mipi_dsi2_get_lane_mbps(void *priv_data, const struct drm_display_mode *mode,
+ 			   unsigned long mode_flags, u32 lanes, u32 format,
+-			   unsigned int *lane_mbps)
++			   unsigned int *lane_khz)
+ {
+ 	struct dw_mipi_dsi2_rockchip *dsi2 = priv_data;
+ 	u64 max_lane_rate, target_phyclk;
+ 	unsigned int lane_rate_kbps;
+-	int bpp;
++	int bpp, ret;
+ 
+ 	max_lane_rate = dsi2->cdata->max_bit_rate_per_lane;
+ 
+@@ -156,13 +156,42 @@
+ 		return -ERANGE;
+ 	}
+ 
+-	dsi2->lane_mbps = lane_rate_kbps / 1000;
+-	*lane_mbps = dsi2->lane_mbps;
++	/*
++	 * lane_rate_kbps is in kbps, which is the same as kHz per lane: keep
++	 * the full resolution, the DSI timing is derived from it.
++	 */
++	dsi2->lane_khz = lane_rate_kbps;
++	*lane_khz = dsi2->lane_khz;
+ 
+ 	if (dsi2->phy) {
+ 		target_phyclk = DIV_ROUND_CLOSEST_ULL(lane_rate_kbps * lanes * 1000, bpp);
+ 		phy_mipi_dphy_get_default_config(target_phyclk, bpp, lanes,
+ 						 &dsi2->phy_opts.mipi_dphy);
++
++		/*
++		 * The DCPHY PLL can never produce exactly the nominal rate,
++		 * so ask the PHY which rate it is really going to generate
++		 * and report that one.
++		 *
++		 * The DSI controller derives PHY_IPI_RATIO and the complete
++		 * video timing (HSA/HBP/HACT/HLINE, LP2HS/HS2LP) from the
++		 * lane rate.  With the nominal (rounded down) rate the DSI
++		 * timing does not match the real byte clock, the pixel stream
++		 * drifts against the PHY clock and periodically slips by a
++		 * FIFO slot, which shows up as a horizontal offset that keeps
++		 * jumping and recovering.  The Rockchip BSP does the same
++		 * thing by feeding the PHY PLL rate back as lane_hs_rate.
++		 */
++		ret = phy_configure(dsi2->phy, &dsi2->phy_opts);
++		if (ret < 0) {
++			dev_err(dsi2->dev, "failed to configure DCPHY: %d\n", ret);
++			return ret;
++		}
++
++		dsi2->lane_khz =
++			DIV_ROUND_CLOSEST_ULL(dsi2->phy_opts.mipi_dphy.hs_clk_rate,
++					      MSEC_PER_SEC);
++		*lane_khz = dsi2->lane_khz;
+ 	}
+ 
+ 	return 0;
+@@ -176,7 +205,7 @@
+ }
+ 
+ static int
+-dw_mipi_dsi2_phy_get_timing(void *priv_data, unsigned int lane_mbps,
++dw_mipi_dsi2_phy_get_timing(void *priv_data, unsigned int lane_khz,
+ 			    struct dw_mipi_dsi2_phy_timing *timing)
+ {
+ 	struct dw_mipi_dsi2_rockchip *dsi2 = priv_data;
+@@ -184,7 +213,7 @@
+ 	unsigned long long tmp, ui;
+ 	unsigned long long hstx_clk;
+ 
+-	hstx_clk = DIV_ROUND_CLOSEST_ULL(dsi2->lane_mbps * USEC_PER_SEC, 16);
++	hstx_clk = DIV_ROUND_CLOSEST_ULL(dsi2->lane_khz * MSEC_PER_SEC, 16);
+ 
+ 	ui = ALIGN(PSEC_PER_SEC, hstx_clk);
+ 	do_div(ui, hstx_clk);
+--- a/drivers/gpu/drm/rockchip/rockchip_drm_vop2.h
++++ b/drivers/gpu/drm/rockchip/rockchip_drm_vop2.h
+@@ -527,6 +527,7 @@
+ #define RK3568_HDR0_DST_ALPHA_CTRL		0x6CC
+ #define RK3568_VP_BG_MIX_CTRL(vp)		(0x6E0 + (vp) * 4)
+ #define RK3568_CLUSTER_DLY_NUM			0x6F0
++#define RK3568_CLUSTER_DLY_NUM1			0x6F4
+ #define RK3568_SMART_DLY_NUM			0x6F8
+ 
+ /* Cluster register definition, offset relative to window base */
+@@ -750,6 +751,11 @@
+ #define RK3568_CLUSTER_DLY_NUM__CLUSTER0_1		GENMASK(15, 8)
+ #define RK3568_CLUSTER_DLY_NUM__CLUSTER0_0		GENMASK(7, 0)
+ 
++#define RK3568_CLUSTER_DLY_NUM1__CLUSTER3_1		GENMASK(31, 24)
++#define RK3568_CLUSTER_DLY_NUM1__CLUSTER3_0		GENMASK(23, 16)
++#define RK3568_CLUSTER_DLY_NUM1__CLUSTER2_1		GENMASK(15, 8)
++#define RK3568_CLUSTER_DLY_NUM1__CLUSTER2_0		GENMASK(7, 0)
++
+ #define RK3568_CLUSTER_WIN_CTRL0__WIN0_EN		BIT(0)
+ 
+ #define RK3568_SMART_REGION0_CTRL__WIN0_EN		BIT(0)
+--- a/drivers/gpu/drm/rockchip/rockchip_vop2_reg.c
++++ b/drivers/gpu/drm/rockchip/rockchip_vop2_reg.c
+@@ -2320,7 +2320,7 @@
+ 	struct vop2 *vop2 = vp->vop2;
+ 	struct vop2_win *win;
+ 	int i = 0;
+-	u32 cdly = 0, sdly = 0;
++	u32 cdly = 0, cdly1 = 0, sdly = 0;
+ 
+ 	for (i = 0; i < vop2->data->win_size; i++) {
+ 		u32 dly;
+@@ -2337,6 +2337,14 @@
+ 			cdly |= FIELD_PREP(RK3568_CLUSTER_DLY_NUM__CLUSTER1_0, dly);
+ 			cdly |= FIELD_PREP(RK3568_CLUSTER_DLY_NUM__CLUSTER1_1, dly);
+ 			break;
++		case ROCKCHIP_VOP2_CLUSTER2:
++			cdly1 |= FIELD_PREP(RK3568_CLUSTER_DLY_NUM1__CLUSTER2_0, dly);
++			cdly1 |= FIELD_PREP(RK3568_CLUSTER_DLY_NUM1__CLUSTER2_1, dly);
++			break;
++		case ROCKCHIP_VOP2_CLUSTER3:
++			cdly1 |= FIELD_PREP(RK3568_CLUSTER_DLY_NUM1__CLUSTER3_0, dly);
++			cdly1 |= FIELD_PREP(RK3568_CLUSTER_DLY_NUM1__CLUSTER3_1, dly);
++			break;
+ 		case ROCKCHIP_VOP2_ESMART0:
+ 			sdly |= FIELD_PREP(RK3568_SMART_DLY_NUM__ESMART0, dly);
+ 			break;
+@@ -2355,6 +2363,14 @@
+ 	}
+ 
+ 	vop2_writel(vop2, RK3568_CLUSTER_DLY_NUM, cdly);
++	/*
++	 * RK3588 has two more cluster windows (Cluster2/Cluster3) whose delay
++	 * values live in RK3568_CLUSTER_DLY_NUM1. They are the AFBC windows
++	 * used by the Android composer, so they must be programmed as well,
++	 * otherwise their stream is not aligned with the other windows in
++	 * the layer mixer (visible as a horizontal offset of that layer).
++	 */
++	vop2_writel(vop2, RK3568_CLUSTER_DLY_NUM1, cdly1);
+ 	vop2_writel(vop2, RK3568_SMART_DLY_NUM, sdly);
+ }
+ 
+@@ -2452,6 +2468,7 @@
+ 
+ static void rk3568_vop2_setup_bg_dly(struct vop2_video_port *vp)
+ {
++	struct vop2 *vop2 = vp->vop2;
+ 	struct drm_crtc *crtc = &vp->crtc;
+ 	struct drm_display_mode *mode = &crtc->state->adjusted_mode;
+ 	u16 hdisplay = mode->crtc_hdisplay;
+@@ -2460,9 +2477,13 @@
+ 	u32 pre_scan_dly;
+ 
+ 	bg_dly = vp->data->pre_scan_max_dly[3];
+-	vop2_writel(vp->vop2, RK3568_VP_BG_MIX_CTRL(vp->id),
++	vop2_writel(vop2, RK3568_VP_BG_MIX_CTRL(vp->id),
+ 		    FIELD_PREP(RK3568_VP_BG_MIX_CTRL__BG_DLY, bg_dly));
+ 
++	/* RK3588 requires a minimum pre-scan hsync length of 8 */
++	if (vop2->version == VOP_VERSION_RK3588 && hsync_len < 8)
++		hsync_len = 8;
++
+ 	pre_scan_dly = ((bg_dly + (hdisplay >> 1) - 1) << 16) | hsync_len;
+ 	vop2_vp_write(vp, RK3568_VP_PRE_SCAN_HTIMING, pre_scan_dly);
+ }

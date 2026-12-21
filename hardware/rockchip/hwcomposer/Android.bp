@@ -1,0 +1,40 @@
+//
+// Copyright (C) 2026 The LineageOS Project
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//      http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+//
+
+package {
+    default_applicable_licenses: ["hardware_rockchip_hwcomposer_license"],
+}
+
+license {
+    name: "hardware_rockchip_hwcomposer_license",
+    visibility: [":__subpackages__"],
+    license_kinds: [
+        "SPDX-license-identifier-Apache-2.0",
+    ],
+    license_text: ["LICENSE"],
+}
+
+// HWC3 for rockchip-drm: AOSP's drm_hwcomposer (external/drm_hwcomposer)
+// with the backend its BackendManager picks for the rockchip-drm device.
+cc_binary {
+    name: "android.hardware.composer.hwc3-service.rockchip",
+    defaults: ["android.hardware.composer.hwc3-service.drm.defaults"],
+    srcs: ["RockchipBackend.cpp"],
+    relative_install_path: "hw",
+    vendor: true,
+    init_rc: ["android.hardware.composer.hwc3-service.rockchip.rc"],
+    vintf_fragments: ["android.hardware.composer.hwc3-service.rockchip.xml"],
+}

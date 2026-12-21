@@ -1,0 +1,168 @@
+From: LineageOS Rockchip port
+Subject: [PATCH] ASoC: es8328: Fily 8 Pro board support
+
+The board is an ES8388 on I2S0 (slave) with the speaker amplifier on
+LOUT1/ROUT1 of Output 1 and a differential main microphone:
+
+ - enable the amplifier through "spk-con-gpio" in the mute callback (the
+   Rockchip es8323 driver toggles the GPIO there),
+ - keep Mic Bias powered whenever the input PGAs are on and cross the
+   stereo ADC muxes so both ADCs see both PGAs,
+ - program the same ES8388/ES8323 register sequence as the stock driver at
+   probe: the codec is not reset on a warm reboot and the power-on defaults
+   leave the DAC/ADC muted (-96 dB), the outputs at -30 dB, the analog
+   mixers in low-power mode and the ADC serial output tri-stated.
+---
+--- a/sound/soc/codecs/es8328.c
++++ b/sound/soc/codecs/es8328.c
+@@ -9,6 +9,7 @@
+ 
+ #include <linux/clk.h>
+ #include <linux/delay.h>
++#include <linux/gpio/consumer.h>
+ #include <linux/module.h>
+ #include <linux/pm.h>
+ #include <linux/regmap.h>
+@@ -84,6 +85,7 @@
+ 	const struct snd_pcm_hw_constraint_list *sysclk_constraints;
+ 	const int *mclk_ratios;
+ 	bool provider;
++	struct gpio_desc *spk_ctl_gpio;
+ 	struct regulator_bulk_data supplies[ES8328_SUPPLY_NUM];
+ };
+ 
+@@ -381,6 +383,10 @@
+ 	{ "Right PGA Mux", "Line 2", "RINPUT2" },
+ 	{ "Right PGA Mux", "Differential", "Differential Mux" },
+ 
++	/* Keep the microphone bias enabled whenever the input PGAs are on. */
++	{ "Left PGA Mux", NULL, "Mic Bias" },
++	{ "Right PGA Mux", NULL, "Mic Bias" },
++
+ 	{ "Differential Mux", "Line 1", "LINPUT1" },
+ 	{ "Differential Mux", "Line 1", "RINPUT1" },
+ 	{ "Differential Mux", "Line 2", "LINPUT2" },
+@@ -389,10 +395,12 @@
+ 	{ "Left ADC Mux", "Stereo", "Left PGA Mux" },
+ 	{ "Left ADC Mux", "Mono (Left)", "Left PGA Mux" },
+ 	{ "Left ADC Mux", "Digital Mono", "Left PGA Mux" },
++	{ "Left ADC Mux", "Stereo", "Right PGA Mux" },
+ 
+ 	{ "Right ADC Mux", "Stereo", "Right PGA Mux" },
+ 	{ "Right ADC Mux", "Mono (Right)", "Right PGA Mux" },
+ 	{ "Right ADC Mux", "Digital Mono", "Right PGA Mux" },
++	{ "Right ADC Mux", "Stereo", "Left PGA Mux" },
+ 
+ 	{ "Left ADC", NULL, "Left ADC Mux" },
+ 	{ "Right ADC", NULL, "Right ADC Mux" },
+@@ -446,6 +454,17 @@
+ 
+ static int es8328_mute(struct snd_soc_dai *dai, int mute, int direction)
+ {
++	struct es8328_priv *es8328 = snd_soc_component_get_drvdata(dai->component);
++
++	/* The Fily 8 Pro enables its speaker amplifier through this GPIO
++	 * (spk-con-gpio), which the Rockchip es8323 driver toggles in its
++	 * mute callback.  Give the amplifier time to settle before the DAC
++	 * is unmuted. */
++	if (es8328->spk_ctl_gpio) {
++		gpiod_set_value_cansleep(es8328->spk_ctl_gpio, mute ? 0 : 1);
++		usleep_range(5000, 7000);
++	}
++
+ 	return snd_soc_component_update_bits(dai->component, ES8328_DACCONTROL3,
+ 			ES8328_DACCONTROL3_DACMUTE,
+ 			mute ? ES8328_DACCONTROL3_DACMUTE : 0);
+@@ -658,6 +677,9 @@
+ 	case SND_SOC_BIAS_PREPARE:
+ 		/* VREF, VMID=2x50k, digital enabled */
+ 		snd_soc_component_write(component, ES8328_CHIPPOWER, 0);
++		snd_soc_component_write(component, ES8328_ANAVOLMANAG, 0x7C);
++		snd_soc_component_write(component, ES8328_CHIPLOPOW1, 0);
++		snd_soc_component_write(component, ES8328_CHIPLOPOW2, 0);
+ 		snd_soc_component_update_bits(component, ES8328_CONTROL1,
+ 				ES8328_CONTROL1_VMIDSEL_MASK |
+ 				ES8328_CONTROL1_ENREF,
+@@ -687,6 +709,9 @@
+ 				ES8328_CONTROL1_ENREF,
+ 				ES8328_CONTROL1_VMIDSEL_500k |
+ 				ES8328_CONTROL1_ENREF);
++		snd_soc_component_write(component, ES8328_ANAVOLMANAG, 0x7C);
++		snd_soc_component_write(component, ES8328_CHIPLOPOW1, 0);
++		snd_soc_component_write(component, ES8328_CHIPLOPOW2, 0);
+ 		break;
+ 
+ 	case SND_SOC_BIAS_OFF:
+@@ -811,6 +836,72 @@
+ 		goto clk_fail;
+ 	}
+ 
++	es8328->spk_ctl_gpio = devm_gpiod_get_optional(component->dev, "spk-con",
++						       GPIOD_OUT_LOW);
++	if (IS_ERR(es8328->spk_ctl_gpio)) {
++		dev_err(component->dev, "unable to get speaker control gpio\n");
++		ret = PTR_ERR(es8328->spk_ctl_gpio);
++		goto clk_fail;
++	}
++
++	/*
++	 * Program the ES8388/ES8323 like Rockchip's es8323 driver does.
++	 * The power-on defaults leave the analog mixers/references in
++	 * low-power mode on some boards (CHIPLOPOW2 0x06), the DAC and ADC
++	 * digital volumes muted (-96 dB), the output volumes at -30 dB and
++	 * the ADC serial output tri-stated (ADCCONTROL3 TRI).  The codec is
++	 * not reset on a warm reboot, so do not rely on the defaults.
++	 */
++	snd_soc_component_write(component, ES8328_CONTROL1, 0x80);
++	snd_soc_component_write(component, ES8328_CONTROL1, 0x00);
++	snd_soc_component_write(component, ES8328_CONTROL2, 0x60);
++	snd_soc_component_write(component, ES8328_CHIPPOWER, 0xF3);
++	snd_soc_component_write(component, ES8328_CHIPPOWER, 0xF0);
++	snd_soc_component_write(component, ES8328_DACCONTROL21, 0x80);
++	snd_soc_component_write(component, ES8328_CONTROL1, 0x36);
++	snd_soc_component_write(component, ES8328_MASTERMODE, 0x00);
++	snd_soc_component_write(component, ES8328_DACPOWER, 0x00);
++	snd_soc_component_write(component, ES8328_CHIPLOPOW2, 0xC3);
++	snd_soc_component_write(component, ES8328_DACCONTROL3, 0x02);
++	/* The main microphone is wired differentially to LINPUT2/RINPUT2
++	 * (the stock HAL selects "DifferentialL/R" + "Differential Mux
++	 * Line 2" and the older Fily driver initialised the same values). */
++	snd_soc_component_write(component, ES8328_ADCCONTROL1, 0x66); /* +18 dB */
++	snd_soc_component_write(component, ES8328_ADCCONTROL2, 0xF0);
++	snd_soc_component_write(component, ES8328_ADCCONTROL3, 0x82);
++	snd_soc_component_write(component, ES8328_ADCCONTROL4, 0x4C);
++	snd_soc_component_write(component, 0x0F, 0x30);
++	snd_soc_component_write(component, ES8328_ADCCONTROL5, 0x02);
++	snd_soc_component_write(component, ES8328_ADCCONTROL8, 0x00);
++	snd_soc_component_write(component, ES8328_ADCCONTROL9, 0x00);
++	snd_soc_component_write(component, ES8328_ADCCONTROL10, 0xEA);
++	snd_soc_component_write(component, ES8328_ADCCONTROL11, 0xC0);
++	snd_soc_component_write(component, ES8328_ADCCONTROL12, 0x05);
++	snd_soc_component_write(component, ES8328_ADCCONTROL13, 0x06);
++	snd_soc_component_write(component, ES8328_ADCCONTROL14, 0x53);
++	snd_soc_component_write(component, ES8328_DACCONTROL1, 0x18);
++	snd_soc_component_write(component, ES8328_DACCONTROL2, 0x02);
++	snd_soc_component_write(component, ES8328_DACCONTROL4, 0x00);
++	snd_soc_component_write(component, ES8328_DACCONTROL5, 0x00);
++	snd_soc_component_write(component, ES8328_DACCONTROL17, 0xB8);
++	snd_soc_component_write(component, ES8328_DACCONTROL20, 0xB8);
++	/* Register 0x35 does not exist on the ES8388/ES8323 (Rockchip's
++	 * es8323 regmap stops at 0x34, so its write to 0x35 is dropped).
++	 * Do not poke it on the real chip. */
++	msleep(20);
++	snd_soc_component_write(component, ES8328_LOUT1VOL, 0x1E);
++	snd_soc_component_write(component, ES8328_ROUT1VOL, 0x1E);
++	snd_soc_component_write(component, ES8328_LOUT2VOL, 0x1E);
++	snd_soc_component_write(component, ES8328_ROUT2VOL, 0x1E);
++	snd_soc_component_write(component, ES8328_ADCPOWER, 0x09);
++	snd_soc_component_write(component, ES8328_CHIPPOWER, 0x00);
++	msleep(20);
++	snd_soc_component_write(component, ES8328_DACPOWER, 0x3C);
++	snd_soc_component_write(component, ES8328_ANAVOLMANAG, 0x7C);
++	snd_soc_component_write(component, ES8328_CHIPLOPOW1, 0x00);
++	snd_soc_component_write(component, ES8328_CHIPLOPOW2, 0x00);
++	snd_soc_component_write(component, ES8328_ADCPOWER, 0x59);
++
+ 	return 0;
+ 
+ clk_fail:

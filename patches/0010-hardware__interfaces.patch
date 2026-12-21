@@ -1,0 +1,19 @@
+diff --git a/audio/aidl/default/Android.bp b/audio/aidl/default/Android.bp
+index f46c2ee30d..ef78ce31b3 100644
+--- a/audio/aidl/default/Android.bp
++++ b/audio/aidl/default/Android.bp
+@@ -447,6 +447,14 @@ cc_library_headers {
+     host_supported: true,
+ }
+ 
++// The effect factory implementation, for device audio effect HAL services built
++// outside this package.
++filegroup {
++    name: "audio_effect_factory_impl",
++    srcs: ["EffectFactory.cpp"],
++    visibility: ["//hardware/rockchip:__subpackages__"],
++}
++
+ prebuilt_etc {
+     name: "android.hardware.audio.service-aidl.example.rc",
+     src: "android.hardware.audio.service-aidl.example.rc",

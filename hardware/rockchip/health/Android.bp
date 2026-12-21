@@ -1,0 +1,55 @@
+//
+// Copyright (C) 2026 The LineageOS Project
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//      http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+//
+
+package {
+    default_applicable_licenses: ["hardware_rockchip_health_license"],
+}
+
+license {
+    name: "hardware_rockchip_health_license",
+    visibility: [":__subpackages__"],
+    license_kinds: [
+        "SPDX-license-identifier-Apache-2.0",
+    ],
+    license_text: ["LICENSE"],
+}
+
+// The health HAL of the Rockchip boards: AOSP's Health/BatteryMonitor over
+// /sys/class/power_supply, where the kernel's power_supply drivers publish
+// the fuel gauge (capacity, status, voltage) and the charger (online, NTC
+// temperature).  It registers IHealth/default and is also the `charger`
+// implementation used for offline charging.
+cc_binary {
+    name: "android.hardware.health-service.rockchip",
+    relative_install_path: "hw",
+    vendor: true,
+
+    defaults: [
+        "libhealth_aidl_impl_user",
+    ],
+    static_libs: [
+        "libhealth_aidl_impl",
+    ],
+    srcs: [
+        "Health.cpp",
+        "main.cpp",
+    ],
+    cflags: ["-Wall", "-Werror"],
+
+    init_rc: ["android.hardware.health-service.rockchip.rc"],
+    vintf_fragments: ["android.hardware.health-service.rockchip.xml"],
+    overrides: ["charger"],
+}

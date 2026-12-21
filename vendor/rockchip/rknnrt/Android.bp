@@ -1,0 +1,70 @@
+//
+// Copyright (C) 2026 The LineageOS Project
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//      http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+//
+
+package {
+    default_applicable_licenses: ["vendor_rockchip_rknnrt_license"],
+}
+
+license {
+    name: "vendor_rockchip_rknnrt_license",
+    visibility: [":__subpackages__"],
+    license_kinds: [
+        "SPDX-license-identifier-Apache-2.0",
+    ],
+    license_text: ["LICENSE"],
+}
+
+// Public rknn_api.h of the independent runtime, also used by the system-side
+// AIDL HAL client shim (hardware/rockchip/rknn/client), which is a system
+// module and therefore cannot point its include dir into vendor/.
+cc_library_headers {
+    name: "librknn_api_headers",
+    export_include_dirs: ["include"],
+}
+
+// Independent RKNN runtime for the RK3588 NPU (RKNPU2): reads .rknn models
+// (NNBG FlatBuffers), turns the converter's per-task register templates into
+// rknpu task/regcmd buffers, drives the mainline rknpu DRM driver and runs
+// the CPU softmax tail.  API-compatible subset of librknnrt in include/.
+cc_library_shared {
+    header_libs: ["librknn_api_headers"],
+    name: "librknnrt",
+    vendor: true,
+
+    srcs: [
+        "rknn_model.c",
+        "rknn_hw.c",
+        "rknn_rt.c",
+        "rknn_api.c",
+    ],
+    export_include_dirs: ["include"],
+    local_include_dirs: ["."],
+
+    cflags: [
+        "-Wall",
+        "-Wextra",
+        "-Wno-unused-parameter",
+        "-Wno-format-truncation",
+        "-Werror",
+    ],
+
+    shared_libs: [
+        "libc",
+        "libm",
+    ],
+
+    version_script: "rknn_api.map",
+}

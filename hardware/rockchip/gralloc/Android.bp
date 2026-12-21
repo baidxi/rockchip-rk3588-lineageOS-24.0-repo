@@ -1,0 +1,51 @@
+//
+// Copyright (C) 2026 The LineageOS Project
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//      http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+//
+
+package {
+    default_applicable_licenses: ["hardware_rockchip_gralloc_license"],
+}
+
+license {
+    name: "hardware_rockchip_gralloc_license",
+    visibility: [":__subpackages__"],
+    license_kinds: [
+        "SPDX-license-identifier-Apache-2.0",
+    ],
+    license_text: ["LICENSE"],
+}
+
+// gralloc for the panthor GPU driver. The allocator and mapper services are
+// AOSP's minigbm (external/minigbm: android.hardware.graphics.allocator-service.minigbm
+// and gralloc.minigbm); this is the backend it compiles in when the board sets
+// SOONG_CONFIG_minigbm_platform := rockchip.
+filegroup {
+    name: "hardware_rockchip_gralloc_sources",
+    srcs: ["panthor.c"],
+}
+
+soong_config_string_variable {
+    name: "platform",
+    values: [
+        "generic",
+        "intel",
+        "meson",
+        "msm",
+        "mt8186",
+        "mt8188",
+        "mt8196",
+        "rockchip",
+    ],
+}

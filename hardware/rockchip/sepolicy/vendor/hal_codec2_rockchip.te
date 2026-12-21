@@ -1,0 +1,20 @@
+# The Rockchip Codec 2 HAL (hardware/rockchip/media) is the component store
+# "default", with the H.264 decoder on the stateless video decoder of the SoC.
+type hal_codec2_rockchip, domain;
+type hal_codec2_rockchip_exec, exec_type, file_type, vendor_file_type;
+
+# The media controller the decode requests are allocated from; the platform
+# has no label for one.
+type rockchip_media_device, dev_type;
+
+init_daemon_domain(hal_codec2_rockchip)
+
+hal_server_domain(hal_codec2_rockchip, hal_codec2)
+
+# Register IComponentStore/default with servicemanager. The platform's
+# hal_codec2.te only grants binder_call(hal_codec2_*_server, servicemanager) to
+# the platform mediaswcodec domain, not to vendor implementations.
+binder_use(hal_codec2_rockchip)
+
+allow hal_codec2_rockchip video_device:chr_file rw_file_perms;
+allow hal_codec2_rockchip rockchip_media_device:chr_file rw_file_perms;

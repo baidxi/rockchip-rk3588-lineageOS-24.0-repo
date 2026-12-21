@@ -1,0 +1,15 @@
+diff --git a/rootdir/etc/public.libraries.android.txt b/rootdir/etc/public.libraries.android.txt
+index 9be2ef69d..2e4c9d4f5 100644
+--- a/rootdir/etc/public.libraries.android.txt
++++ b/rootdir/etc/public.libraries.android.txt
+@@ -21,6 +21,10 @@ libm.so
+ libnativehelper.so
+ libnativewindow.so
+ libneuralnetworks.so nopreload
++# The RKNN AIDL HAL client shim: rknn_api.h over binder to rockchip.rknn.IRknn.
++# Applications need <uses-native-library android:name="librknnrt"
++# android:required="false"/> in their manifest to load it on Android 12+.
++librknnrt.so nopreload
+ libOpenMAXAL.so
+ libOpenSLES.so
+ libRS.so

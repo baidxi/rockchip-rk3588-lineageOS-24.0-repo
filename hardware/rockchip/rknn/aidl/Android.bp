@@ -1,0 +1,48 @@
+//
+// Copyright (C) 2026 The LineageOS Project
+//
+// SPDX-License-Identifier: Apache-2.0
+//
+
+// AIDL interface of the Rockchip RKNN HAL (hardware/rockchip/rknn).
+//
+// The interface is a VINTF-stable AIDL HAL (package rockchip.rknn, declared
+// in android.hardware.rknn-service.rockchip.xml): the HAL service is a vendor
+// process and applications call it through the system-side rknn_api shim in
+// client/.  A VINTF stability binder is the stability level both sides may
+// use across the Treble boundary (a vendor-stability binder is rejected from
+// the system side, and vice versa).
+package {
+    default_applicable_licenses: ["hardware_rockchip_rknn_license"],
+}
+
+aidl_interface {
+    name: "rockchip.rknn",
+    vendor_available: true,
+    stability: "vintf",
+    srcs: [
+        "rockchip/rknn/*.aidl",
+    ],
+    backend: {
+        ndk: {
+            enabled: true,
+        },
+        cpp: {
+            enabled: false,
+        },
+        java: {
+            enabled: false,
+        },
+        rust: {
+            enabled: false,
+        },
+    },
+    frozen: true,
+    versions_with_info: [
+        {
+            version: "1",
+            imports: [],
+        },
+    ],
+
+}

@@ -1,0 +1,99 @@
+//
+// Copyright (C) 2026 The LineageOS Project
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//      http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+//
+
+// A Soong namespace importing AOSP's V4L2 Codec 2 project: the component
+// framework the decoder plugs into, and libchrome that framework is built on,
+// are only visible inside it.
+soong_namespace {
+    imports: ["external/v4l2_codec2"],
+}
+
+package {
+    default_applicable_licenses: ["hardware_rockchip_media_license"],
+}
+
+license {
+    name: "hardware_rockchip_media_license",
+    visibility: [":__subpackages__"],
+    license_kinds: [
+        "SPDX-license-identifier-Apache-2.0",
+    ],
+    license_text: ["LICENSE"],
+}
+
+// The Codec 2 HAL of the platform (hardware/rockchip/media): the component
+// store the framework knows as "default", served over AIDL by the defaults of
+// libcodec2-aidl, with the H.264 decoder on rkvdec and the H.264 encoder on
+// VEPU580.  AOSP's V4L2 Codec 2 HAL provides the component framework they
+// plug into.
+cc_binary {
+    name: "android.hardware.media.c2-service.rockchip",
+    relative_install_path: "hw",
+    vendor: true,
+
+    defaults: ["libcodec2-aidl-defaults"],
+    srcs: [
+        "Av1Decoder.cpp",
+        "Av1Parser.cpp",
+        "H264AccessUnit.cpp",
+        "H264Dpb.cpp",
+        "H264Decoder.cpp",
+        "HevcAccessUnit.cpp",
+        "HevcDecoder.cpp",
+        "HevcDpb.cpp",
+        "HevcParser.cpp",
+        "RkvencEncoder.cpp",
+        "H264Parser.cpp",
+        "RockchipComponentFactory.cpp",
+        "RockchipComponentStore.cpp",
+        "RockchipDecodeComponent.cpp",
+        "RockchipEncodeComponent.cpp",
+        "RockchipEncodeInterface.cpp",
+        "V4L2StatelessDevice.cpp",
+        "service.cpp",
+    ],
+    // The OBU parser of libgav1, which the AV1 decoder component uses.
+    // Its headers see these definitions, as they do when the library is
+    // built.
+    cflags: [
+        "-DLIBGAV1_MAX_BITDEPTH=12",
+        "-DLIBGAV1_THREADPOOL_USE_STD_MUTEX",
+    ],
+    header_libs: [
+        "libcodec2_soft_common_headers",
+        "libui_headers",
+    ],
+    static_libs: [
+        "libgav1_parser",
+    ],
+    shared_libs: [
+        "libavservices_minijail",
+        "libchrome",
+        "libcodec2_vndk",
+        "libcutils",
+        "liblog",
+        "librockchip_grallocinfo",
+        "libui",
+        "libutils",
+        "libv4l2_codec2_common",
+        "libv4l2_codec2_components",
+    ],
+
+    required: ["android.hardware.media.c2-default-seccomp_policy"],
+
+    init_rc: ["android.hardware.media.c2-service.rockchip.rc"],
+    vintf_fragments: ["android.hardware.media.c2-service.rockchip.xml"],
+}

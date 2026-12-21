@@ -1,0 +1,12 @@
+diff --git a/Android.bp b/Android.bp
+index f92a42e34..b3a386066 100644
+--- a/Android.bp
++++ b/Android.bp
+@@ -899,6 +899,7 @@ cc_library {
+         "//hardware/interfaces/keymaster/4.0/vts/performance",
+         "//hardware/interfaces/security/keymint/aidl/vts/performance",
+         "//hardware/libhardware/modules/camera/3_4",
++        "//hardware/rockchip/media",
+         "//packages/modules/Bluetooth:__subpackages__",
+         "//system/fs/fs_mgr/libfs_avb",
+         "//system/fs/fs_mgr/libsnapshot",

@@ -1,0 +1,7 @@
+# android.hardware.usb.gadget-service.rockchip reads the negotiated speed of
+# its controller (IUsbGadget::getUsbSpeed) from /sys/class/udc/<udc>/, named
+# by sys.usb.controller, and watches the FunctionFS directories with inotify
+# until adbd / the MTP server have written their descriptors.
+allow hal_usb_gadget_default sysfs:file r_file_perms;
+allow hal_usb_gadget_default functionfs:dir { watch watch_reads };
+get_prop(hal_usb_gadget_default, usb_control_prop)

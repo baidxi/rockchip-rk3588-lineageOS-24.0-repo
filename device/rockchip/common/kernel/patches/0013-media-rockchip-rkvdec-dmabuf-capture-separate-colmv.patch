@@ -1,0 +1,367 @@
+From: LineageOS Rockchip port
+Subject: [PATCH] media: rockchip: rkvdec: DMABUF capture buffers with their own COLMV
+
+The CAPTURE queue has accepted DMABUF buffers since the mainline driver,
+but the decoded frames of this SoC have the motion vector workspace
+(COLMV) appended to the pixels, so a DMABUF buffer must be the size of
+the pixels plus the workspace, at the offset the driver derives from the
+decoded format.
+
+The Codec 2 H.264/H.265 decoder HAL decodes straight into the graphic
+buffers of its block pool (the buffers of the client's output surface),
+which hold the pixels only.  For a DMABUF CAPTURE queue the driver now
+keeps the COLMV workspace of every buffer in a buffer of its own,
+allocated with the queue, and the buffer sizes of such a queue are those
+of the pixels; MMAP capture buffers keep the workspace past the pixels
+as before.  VP9, which places its workspace at an offset of its own,
+does not take DMABUF capture buffers.
+---
+--- a/drivers/media/platform/rockchip/rkvdec/rkvdec.c
++++ b/drivers/media/platform/rockchip/rkvdec/rkvdec.c
+@@ -105,11 +105,89 @@
+ 
+ 	v4l2_fill_pixfmt_mp(pix_mp, pix_mp->pixelformat, pix_mp->width, pix_mp->height);
+ 
+-	ctx->colmv_offset = pix_mp->plane_fmt[0].sizeimage;
+-
+ 	pix_mp->plane_fmt[0].sizeimage += variant->ops->colmv_size(pix_mp->width, pix_mp->height);
+ }
+ 
++/*
++ * The size of the pixels of a decoded frame, without the COLMV workspace the
++ * driver appends to the sizeimage of the decoded format.
++ */
++static u32 rkvdec_decoded_image_size(struct rkvdec_ctx *ctx)
++{
++	struct v4l2_pix_format_mplane *pix_mp = &ctx->decoded_fmt.fmt.pix_mp;
++
++	return pix_mp->plane_fmt[0].sizeimage -
++	       ctx->dev->variant->ops->colmv_size(pix_mp->width, pix_mp->height);
++}
++
++static void rkvdec_update_colmv_offset(struct rkvdec_ctx *ctx)
++{
++	ctx->colmv_offset = rkvdec_decoded_image_size(ctx);
++}
++
++static void rkvdec_free_colmv(struct rkvdec_ctx *ctx)
++{
++	struct rkvdec_dev *rkvdec = ctx->dev;
++	unsigned int i;
++
++	if (!ctx->colmv_bufs)
++		return;
++
++	for (i = 0; i < ctx->colmv_buf_count; i++) {
++		if (ctx->colmv_bufs[i].cpu)
++			dma_free_coherent(rkvdec->dev, ctx->colmv_buf_size,
++					  ctx->colmv_bufs[i].cpu, ctx->colmv_bufs[i].dma);
++	}
++	kfree(ctx->colmv_bufs);
++	ctx->colmv_bufs = NULL;
++	ctx->colmv_buf_count = 0;
++	ctx->colmv_buf_size = 0;
++}
++
++static int rkvdec_alloc_colmv(struct rkvdec_ctx *ctx, unsigned int count)
++{
++	struct rkvdec_dev *rkvdec = ctx->dev;
++	struct v4l2_pix_format_mplane *pix_mp = &ctx->decoded_fmt.fmt.pix_mp;
++	u32 colmv_size = rkvdec->variant->ops->colmv_size(pix_mp->width, pix_mp->height);
++	unsigned int i;
++	int ret;
++
++	if (!colmv_size || !count)
++		return 0;
++
++	rkvdec_free_colmv(ctx);
++
++	ctx->colmv_bufs = kcalloc(count, sizeof(*ctx->colmv_bufs), GFP_KERNEL);
++	if (!ctx->colmv_bufs)
++		return -ENOMEM;
++	ctx->colmv_buf_count = count;
++	ctx->colmv_buf_size = colmv_size;
++
++	for (i = 0; i < count; i++) {
++		struct rkvdec_colmv_buf *buf = &ctx->colmv_bufs[i];
++
++		buf->cpu = dma_alloc_coherent(rkvdec->dev, colmv_size, &buf->dma, GFP_KERNEL);
++		if (!buf->cpu) {
++			ret = -ENOMEM;
++			goto err_free;
++		}
++	}
++
++	return 0;
++
++err_free:
++	rkvdec_free_colmv(ctx);
++	return ret;
++}
++
++dma_addr_t rkvdec_colmv_dma_addr(struct rkvdec_ctx *ctx, struct vb2_buffer *vb)
++{
++	if (ctx->colmv_bufs && vb->index < ctx->colmv_buf_count)
++		return ctx->colmv_bufs[vb->index].dma;
++
++	return vb2_dma_contig_plane_dma_addr(vb, 0) + ctx->colmv_offset;
++}
++
+ static void rkvdec_reset_fmt(struct rkvdec_ctx *ctx, struct v4l2_format *f,
+ 			     u32 fourcc)
+ {
+@@ -133,6 +211,7 @@
+ 	f->fmt.pix_mp.width = ctx->coded_fmt.fmt.pix_mp.width;
+ 	f->fmt.pix_mp.height = ctx->coded_fmt.fmt.pix_mp.height;
+ 	rkvdec_fill_decoded_pixfmt(ctx, &f->fmt.pix_mp);
++	rkvdec_update_colmv_offset(ctx);
+ }
+ 
+ static int rkvdec_try_ctrl(struct v4l2_ctrl *ctrl)
+@@ -746,6 +825,7 @@
+ 		return ret;
+ 
+ 	ctx->decoded_fmt = *f;
++	rkvdec_update_colmv_offset(ctx);
+ 	return 0;
+ }
+ 
+@@ -891,6 +971,17 @@
+ 	.vidioc_try_decoder_cmd = v4l2_m2m_ioctl_stateless_try_decoder_cmd,
+ };
+ 
++/*
++ * Whether the CAPTURE queue holds DMABUF buffers.  Such a buffer is a frame
++ * buffer of the caller (the pixels only, without the COLMV workspace), so
++ * the COLMV of each buffer lives in a buffer the driver allocates, and the
++ * buffer sizes are those of the pixels.
++ */
++static bool rkvdec_capture_is_dmabuf(struct vb2_queue *vq)
++{
++	return V4L2_TYPE_IS_CAPTURE(vq->type) && vq->memory == VB2_MEMORY_DMABUF;
++}
++
+ static int rkvdec_queue_setup(struct vb2_queue *vq, unsigned int *num_buffers,
+ 			      unsigned int *num_planes, unsigned int sizes[],
+ 			      struct device *alloc_devs[])
+@@ -904,18 +995,34 @@
+ 	else
+ 		f = &ctx->decoded_fmt;
+ 
++	if (rkvdec_capture_is_dmabuf(vq)) {
++		/* VP9 places its motion vector workspace inside the decoded
++		 * buffer at an offset of its own, past the pixels. */
++		if (!ctx->coded_fmt_desc ||
++		    ctx->coded_fmt_desc->fourcc == V4L2_PIX_FMT_VP9_FRAME)
++			return -EINVAL;
++	}
++
+ 	if (*num_planes) {
+ 		if (*num_planes != f->fmt.pix_mp.num_planes)
+ 			return -EINVAL;
+ 
+ 		for (i = 0; i < f->fmt.pix_mp.num_planes; i++) {
+-			if (sizes[i] < f->fmt.pix_mp.plane_fmt[i].sizeimage)
++			u32 sizeimage = f->fmt.pix_mp.plane_fmt[i].sizeimage;
++
++			if (rkvdec_capture_is_dmabuf(vq) && !i)
++				sizeimage = rkvdec_decoded_image_size(ctx);
++
++			if (sizes[i] < sizeimage)
+ 				return -EINVAL;
+ 		}
+ 	} else {
+ 		*num_planes = f->fmt.pix_mp.num_planes;
+-		for (i = 0; i < f->fmt.pix_mp.num_planes; i++)
++		for (i = 0; i < f->fmt.pix_mp.num_planes; i++) {
+ 			sizes[i] = f->fmt.pix_mp.plane_fmt[i].sizeimage;
++			if (rkvdec_capture_is_dmabuf(vq) && !i)
++				sizes[i] = rkvdec_decoded_image_size(ctx);
++		}
+ 	}
+ 
+ 	return 0;
+@@ -936,6 +1043,9 @@
+ 	for (i = 0; i < f->fmt.pix_mp.num_planes; ++i) {
+ 		u32 sizeimage = f->fmt.pix_mp.plane_fmt[i].sizeimage;
+ 
++		if (rkvdec_capture_is_dmabuf(vq) && !i)
++			sizeimage = rkvdec_decoded_image_size(ctx);
++
+ 		if (vb2_plane_size(vb, i) < sizeimage)
+ 			return -EINVAL;
+ 	}
+@@ -945,8 +1055,14 @@
+ 	 * (for OUTPUT buffers, if userspace passes 0 bytesused, v4l2-core sets
+ 	 * it to buffer length).
+ 	 */
+-	if (V4L2_TYPE_IS_CAPTURE(vq->type))
+-		vb2_set_plane_payload(vb, 0, f->fmt.pix_mp.plane_fmt[0].sizeimage);
++	if (V4L2_TYPE_IS_CAPTURE(vq->type)) {
++		u32 sizeimage = f->fmt.pix_mp.plane_fmt[0].sizeimage;
++
++		if (rkvdec_capture_is_dmabuf(vq))
++			sizeimage = rkvdec_decoded_image_size(ctx);
++
++		vb2_set_plane_payload(vb, 0, sizeimage);
++	}
+ 
+ 	return 0;
+ }
+@@ -981,8 +1097,12 @@
+ 	const struct rkvdec_variant *variant = ctx->dev->variant;
+ 	int ret;
+ 
+-	if (V4L2_TYPE_IS_CAPTURE(q->type))
+-		return 0;
++	if (V4L2_TYPE_IS_CAPTURE(q->type)) {
++		if (q->memory != VB2_MEMORY_DMABUF)
++			return 0;
++
++		return rkvdec_alloc_colmv(ctx, vb2_get_num_buffers(q));
++	}
+ 
+ 	desc = ctx->coded_fmt_desc;
+ 	if (WARN_ON(!desc))
+@@ -1044,6 +1164,9 @@
+ 	}
+ 
+ 	rkvdec_queue_cleanup(q, VB2_BUF_STATE_ERROR);
++
++	if (V4L2_TYPE_IS_CAPTURE(q->type))
++		rkvdec_free_colmv(ctx);
+ }
+ 
+ static const struct vb2_ops rkvdec_queue_ops = {
+@@ -1320,6 +1443,7 @@
+ 
+ 	v4l2_fh_del(&ctx->fh, filp);
+ 	v4l2_m2m_ctx_release(ctx->fh.m2m_ctx);
++	rkvdec_free_colmv(ctx);
+ 	v4l2_ctrl_handler_free(&ctx->ctrl_hdl);
+ 	v4l2_fh_exit(&ctx->fh);
+ 	kfree(ctx);
+--- a/drivers/media/platform/rockchip/rkvdec/rkvdec.h
++++ b/drivers/media/platform/rockchip/rkvdec/rkvdec.h
+@@ -144,6 +144,17 @@
+ 	const struct rkvdec_variant *variant;
+ };
+ 
++/*
++ * The motion vector workspace of a decoded picture (COLMV).  With MMAP
++ * capture buffers it lives past the pixels of the buffer the decoder writes
++ * into; a DMABUF capture buffer (the memory of a block pool) holds the pixels
++ * only, so the driver keeps the workspace in a buffer of its own.
++ */
++struct rkvdec_colmv_buf {
++	void *cpu;
++	dma_addr_t dma;
++};
++
+ struct rkvdec_ctx {
+ 	struct v4l2_fh fh;
+ 	struct v4l2_format coded_fmt;
+@@ -154,6 +165,9 @@
+ 	enum rkvdec_image_fmt image_fmt;
+ 	struct rkvdec_rcb_config *rcb_config;
+ 	u32 colmv_offset;
++	struct rkvdec_colmv_buf *colmv_bufs;
++	unsigned int colmv_buf_count;
++	u32 colmv_buf_size;
+ 	void *priv;
+ 	u8 has_sps_st_rps: 1;
+ 	u8 has_sps_lt_rps: 1;
+@@ -183,6 +197,13 @@
+ 
+ void rkvdec_quirks_disable_qos(struct rkvdec_ctx *ctx);
+ 
++/*
++ * The device address of the COLMV workspace of the decoded buffer |vb|: its
++ * own buffer when the capture queue holds DMABUF buffers, the end of the
++ * pixels of |vb| otherwise.
++ */
++dma_addr_t rkvdec_colmv_dma_addr(struct rkvdec_ctx *ctx, struct vb2_buffer *vb);
++
+ /* RKVDEC ops */
+ extern const struct rkvdec_coded_fmt_ops rkvdec_h264_fmt_ops;
+ extern const struct rkvdec_coded_fmt_ops rkvdec_hevc_fmt_ops;
+--- a/drivers/media/platform/rockchip/rkvdec/rkvdec-vdpu381-hevc.c
++++ b/drivers/media/platform/rockchip/rkvdec/rkvdec-vdpu381-hevc.c
+@@ -469,7 +469,7 @@
+ 		regs->hevc_addr.reg164_180_ref_base[i] = buf_dma;
+ 
+ 		/* Set COLMV addresses */
+-		regs->hevc_addr.reg182_198_colmv_base[i] = buf_dma + ctx->colmv_offset;
++		regs->hevc_addr.reg182_198_colmv_base[i] = rkvdec_colmv_dma_addr(ctx, vb_buf);
+ 
+ 		regs->hevc_param.reg067_082_ref_poc[i] =
+ 			dpb[i].pic_order_cnt_val;
+@@ -489,7 +489,7 @@
+ 	regs->common_addr.error_ref_base = dst_addr;
+ 
+ 	/* Set colmv address */
+-	regs->common_addr.colmv_cur_base = dst_addr + ctx->colmv_offset;
++	regs->common_addr.colmv_cur_base = rkvdec_colmv_dma_addr(ctx, &dst_buf->vb2_buf);
+ 
+ 	/* Set RCB addresses */
+ 	for (i = 0; i < rkvdec_rcb_buf_count(ctx); i++)
+--- a/drivers/media/platform/rockchip/rkvdec/rkvdec-vdpu381-h264.c
++++ b/drivers/media/platform/rockchip/rkvdec/rkvdec-vdpu381-h264.c
+@@ -311,7 +311,7 @@
+ 		regs->h264_addr.reg164_180_ref_base[i] = buf_dma;
+ 
+ 		/* Set COLMV addresses */
+-		regs->h264_addr.reg182_198_colmv_base[i] = buf_dma + ctx->colmv_offset;
++		regs->h264_addr.reg182_198_colmv_base[i] = rkvdec_colmv_dma_addr(ctx, vb_buf);
+ 
+ 		struct rkvdec_vdpu381_h264_ref_info *ref_info =
+ 			&regs->h264_param.reg099_102_ref_info_regs[i / 4].ref_info[i % 4];
+@@ -342,7 +342,7 @@
+ 	regs->common_addr.error_ref_base = dst_addr;
+ 
+ 	/* Set colmv address */
+-	regs->common_addr.colmv_cur_base = dst_addr + ctx->colmv_offset;
++	regs->common_addr.colmv_cur_base = rkvdec_colmv_dma_addr(ctx, &dst_buf->vb2_buf);
+ 
+ 	/* Set RCB addresses */
+ 	for (i = 0; i < rkvdec_rcb_buf_count(ctx); i++)
+--- a/drivers/media/platform/rockchip/rkvdec/rkvdec-vdpu383-hevc.c
++++ b/drivers/media/platform/rockchip/rkvdec/rkvdec-vdpu383-hevc.c
+@@ -418,7 +418,7 @@
+ 		regs->h26x_addr.reg195_210_payload_st_ref_base[i] = buf_dma;
+ 
+ 		/* Set COLMV addresses */
+-		regs->h26x_addr.reg217_232_colmv_ref_base[i] = buf_dma + ctx->colmv_offset;
++		regs->h26x_addr.reg217_232_colmv_ref_base[i] = rkvdec_colmv_dma_addr(ctx, vb_buf);
+ 	}
+ 
+ 	/* Set rlc base address (input stream) */
+@@ -432,7 +432,7 @@
+ 	regs->h26x_addr.reg192_payload_st_cur_base = dst_addr;
+ 
+ 	/* Set colmv address */
+-	regs->h26x_addr.reg216_colmv_cur_base = dst_addr + ctx->colmv_offset;
++	regs->h26x_addr.reg216_colmv_cur_base = rkvdec_colmv_dma_addr(ctx, &dst_buf->vb2_buf);
+ 
+ 	/* Set RCB addresses */
+ 	for (i = 0; i < rkvdec_rcb_buf_count(ctx); i++) {
+--- a/drivers/media/platform/rockchip/rkvdec/rkvdec-vdpu383-h264.c
++++ b/drivers/media/platform/rockchip/rkvdec/rkvdec-vdpu383-h264.c
+@@ -317,7 +317,7 @@
+ 		regs->h26x_addr.reg195_210_payload_st_ref_base[i] = buf_dma;
+ 
+ 		/* Set COLMV addresses */
+-		regs->h26x_addr.reg217_232_colmv_ref_base[i] = buf_dma + ctx->colmv_offset;
++		regs->h26x_addr.reg217_232_colmv_ref_base[i] = rkvdec_colmv_dma_addr(ctx, vb_buf);
+ 	}
+ 
+ 	/* Set rlc base address (input stream) */
+@@ -331,7 +331,7 @@
+ 	regs->h26x_addr.reg192_payload_st_cur_base = dst_addr;
+ 
+ 	/* Set colmv address */
+-	regs->h26x_addr.reg216_colmv_cur_base = dst_addr + ctx->colmv_offset;
++	regs->h26x_addr.reg216_colmv_cur_base = rkvdec_colmv_dma_addr(ctx, &dst_buf->vb2_buf);
+ 
+ 	/* Set RCB addresses */
+ 	for (i = 0; i < rkvdec_rcb_buf_count(ctx); i++) {

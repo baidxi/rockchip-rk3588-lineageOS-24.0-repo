@@ -1,0 +1,3 @@
+# AOSP's minigbm allocator with the panthor backend (hardware/rockchip/gralloc)
+# allocates on the GPU render node.
+allow hal_graphics_allocator_default gpu_device:chr_file rw_file_perms;

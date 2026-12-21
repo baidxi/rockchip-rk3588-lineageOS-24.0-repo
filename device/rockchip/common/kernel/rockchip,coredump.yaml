@@ -1,0 +1,54 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/soc/rockchip/rockchip,coredump.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Rockchip crash dump service in BL31
+
+maintainers:
+  - The LineageOS Project
+
+description: |
+  The BL31 firmware of Rockchip SoCs provides a crash dump service (SiP SMC
+  0x82000030): when the kernel panics, BL31 serves the non-secure RAM over
+  USB in device mode instead of rebooting, until the host has read the memory
+  and asks for a reset.
+
+  The node describes the memory BL31 may use for the DMA of its USB
+  controller.
+
+properties:
+  compatible:
+    const: rockchip,rk3588-coredump
+
+  memory-region:
+    maxItems: 1
+    description:
+      Reserved memory, with no-map, at least 64 KiB, for the DMA of the USB
+      controller driven by BL31.
+
+required:
+  - compatible
+  - memory-region
+
+additionalProperties: false
+
+examples:
+  - |
+    reserved-memory {
+        #address-cells = <2>;
+        #size-cells = <2>;
+        ranges;
+
+        coredump-scratch@8100000 {
+            reg = <0x0 0x08100000 0x0 0x10000>;
+            no-map;
+        };
+    };
+
+    coredump {
+        compatible = "rockchip,rk3588-coredump";
+        memory-region = <&coredump_scratch>;
+    };
+...

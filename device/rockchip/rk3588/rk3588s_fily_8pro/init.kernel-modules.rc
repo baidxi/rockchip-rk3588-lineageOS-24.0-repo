@@ -1,0 +1,20 @@
+# The kernel modules of the vendor image: device/rockchip/common/firmware.mk
+# installs the modules PRODUCT_KERNEL_MODULES names (BoardConfig.mk, in this
+# order) in /vendor/lib/modules.  Nothing else loads them: the boot ramdisk has
+# no /lib/modules, and first stage init reads only that.  They go in before the
+# HALs start (class hal, on boot): the Codec 2 HAL finds the decoder when it
+# starts and the encoder when a component is created.
+# The order matters: the decoders need v4l2-mem2mem, v4l2-h264 and v4l2-vp9,
+# and the AV1 decoder (hantro-vpu) needs v4l2-jpeg as well.  hantro-vpu also
+# binds the SoC's vpu121/vepu121 nodes (an H.264 decoder and a JPEG encoder);
+# it loads after rockchip-vdec so the H.264 decoder node of rkvdec comes
+# first on /dev/video and stays the one the Codec 2 HAL opens for H.264.
+on early-init
+    insmod /vendor/lib/modules/v4l2-mem2mem.ko
+    insmod /vendor/lib/modules/v4l2-h264.ko
+    insmod /vendor/lib/modules/v4l2-vp9.ko
+    insmod /vendor/lib/modules/v4l2-jpeg.ko
+    insmod /vendor/lib/modules/rockchip-vdec.ko
+    insmod /vendor/lib/modules/rockchip-rkvenc.ko
+    insmod /vendor/lib/modules/hantro-vpu.ko
+    insmod /vendor/lib/modules/rknpu.ko

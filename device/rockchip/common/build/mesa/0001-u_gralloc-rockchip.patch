@@ -1,0 +1,257 @@
+From: LineageOS Rockchip port
+Subject: [PATCH] u_gralloc: describe buffers through librockchip_grallocinfo
+
+The Rockchip boards get their graphics buffers from minigbm's allocator
+and Mesa is built with the NDK for them (device/rockchip/common/build/
+build_mesa.sh), which leaves it with the gralloc0 fallback of u_gralloc:
+that one needs a legacy gralloc module and lock_ycbcr, neither of which
+exists there, so it could not describe a single buffer by itself and video
+buffers (YUV) not at all.
+
+librockchip_grallocinfo (hardware/rockchip/mesa/grallocinfo) asks the
+platform's mapper for the DRM fourcc, the modifier, the plane layout and
+the color information of a buffer through a C ABI.  The new backend loads
+it at run time and is tried before the other fallbacks; when the library
+is missing Mesa behaves as before.
+
+Without it SurfaceFlinger aborts in RenderEngine ("Failed to create a
+valid texture ... format:35") whenever it has to compose a video layer
+with the GPU, which restarts the framework.
+
+The header of the library is found through -Dc_args of build_mesa.sh.
+---
+diff --git a/src/util/u_gralloc/meson.build b/src/util/u_gralloc/meson.build
+index a4aee6f5c3f..aa8d60de14a 100644
+--- a/src/util/u_gralloc/meson.build
++++ b/src/util/u_gralloc/meson.build
+@@ -15,6 +15,7 @@ files_u_gralloc = files(
+   'u_gralloc_cros_api.c',
+   'u_gralloc_libdrm.c',
+   'u_gralloc_qcom.c',
++  'u_gralloc_rockchip.c',
+ )
+ 
+ if dep_android_ui.found()
+diff --git a/src/util/u_gralloc/u_gralloc.c b/src/util/u_gralloc/u_gralloc.c
+index 960986fb89e..0deb39ed98f 100644
+--- a/src/util/u_gralloc/u_gralloc.c
++++ b/src/util/u_gralloc/u_gralloc.c
+@@ -28,6 +28,7 @@ static const struct u_grallocs {
+ #ifdef USE_IMAPPER4_METADATA_API
+    {.type = U_GRALLOC_TYPE_GRALLOC4, .create = u_gralloc_imapper_api_create},
+ #endif /* USE_IMAPPER4_METADATA_API */
++   {.type = U_GRALLOC_TYPE_MAPPERINFO, .create = u_gralloc_rockchip_create},
+    {.type = U_GRALLOC_TYPE_LIBDRM, .create = u_gralloc_libdrm_create},
+    {.type = U_GRALLOC_TYPE_QCOM, .create = u_gralloc_qcom_create},
+    {.type = U_GRALLOC_TYPE_FALLBACK, .create = u_gralloc_fallback_create},
+diff --git a/src/util/u_gralloc/u_gralloc.h b/src/util/u_gralloc/u_gralloc.h
+index 334b39e772e..d9412b2df02 100644
+--- a/src/util/u_gralloc/u_gralloc.h
++++ b/src/util/u_gralloc/u_gralloc.h
+@@ -51,6 +51,7 @@ enum u_gralloc_type {
+    U_GRALLOC_TYPE_AUTO,
+    U_GRALLOC_TYPE_GRALLOC4,
+    U_GRALLOC_TYPE_CROS,
++   U_GRALLOC_TYPE_MAPPERINFO,
+    U_GRALLOC_TYPE_LIBDRM,
+    U_GRALLOC_TYPE_QCOM,
+    U_GRALLOC_TYPE_FALLBACK,
+diff --git a/src/util/u_gralloc/u_gralloc_internal.h b/src/util/u_gralloc/u_gralloc_internal.h
+index 80975607f44..4a20ca69ed3 100644
+--- a/src/util/u_gralloc/u_gralloc_internal.h
++++ b/src/util/u_gralloc/u_gralloc_internal.h
+@@ -35,6 +35,7 @@ extern struct u_gralloc *u_gralloc_cros_api_create(void);
+ #ifdef USE_IMAPPER4_METADATA_API
+ extern struct u_gralloc *u_gralloc_imapper_api_create(void);
+ #endif
++extern struct u_gralloc *u_gralloc_rockchip_create(void);
+ extern struct u_gralloc *u_gralloc_qcom_create(void);
+ extern struct u_gralloc *u_gralloc_libdrm_create(void);
+ extern struct u_gralloc *u_gralloc_fallback_create(void);
+--- /dev/null	2026-12-11 08:48:53.891691438 +0800
++++ b/src/util/u_gralloc/u_gralloc_rockchip.c	2026-12-18 21:23:24.405333036 +0800
+@@ -0,0 +1,184 @@
++/*
++ * Mesa 3-D graphics library
++ *
++ * Copyright (C) 2026 The LineageOS Project
++ * SPDX-License-Identifier: MIT
++ *
++ * Gralloc buffers described by librockchip_grallocinfo (Rockchip boards):
++ * a small library that asks the platform's mapper for the DRM fourcc, the
++ * modifier, the plane layout and the color information of a buffer.  Mesa is
++ * built with the NDK for these boards and so cannot call the platform's
++ * GraphicBufferMapper itself.
++ */
++
++#include <dlfcn.h>
++#include <errno.h>
++#include <string.h>
++
++#include "util/log.h"
++#include "util/macros.h"
++#include "util/u_memory.h"
++#include "u_gralloc_internal.h"
++
++#include <cutils/native_handle.h>
++#include <grallocinfo/grallocinfo.h>
++
++struct rockchip_gralloc {
++   struct u_gralloc base;
++   void *lib;
++   int (*get_info)(const native_handle_t *handle, struct grallocinfo_buffer *out);
++};
++
++/* Constants of android.hardware.graphics.common.V1_2.Dataspace. */
++#define DATASPACE_STANDARD_MASK 63 << 16
++#define DATASPACE_STANDARD_BT709 1 << 16
++#define DATASPACE_STANDARD_BT2020 6 << 16
++#define DATASPACE_STANDARD_BT2020_CONSTANT_LUMINANCE 7 << 16
++#define DATASPACE_RANGE_MASK 7 << 27
++#define DATASPACE_RANGE_FULL 1 << 27
++
++static int
++rockchip_get_buffer_color_info(struct u_gralloc *gralloc,
++                               struct u_gralloc_buffer_handle *hnd,
++                               struct u_gralloc_buffer_color_info *out)
++{
++   struct rockchip_gralloc *gr = (struct rockchip_gralloc *)gralloc;
++   struct grallocinfo_buffer info;
++
++   if (!hnd->handle)
++      return -EINVAL;
++
++   if (gr->get_info(hnd->handle, &info))
++      return -EINVAL;
++
++   /* default to __DRI_YUV_COLOR_SPACE_ITU_REC601 */
++   switch (info.dataspace & DATASPACE_STANDARD_MASK) {
++   case DATASPACE_STANDARD_BT709:
++      out->yuv_color_space = __DRI_YUV_COLOR_SPACE_ITU_REC709;
++      break;
++   case DATASPACE_STANDARD_BT2020:
++   case DATASPACE_STANDARD_BT2020_CONSTANT_LUMINANCE:
++      out->yuv_color_space = __DRI_YUV_COLOR_SPACE_ITU_REC2020;
++      break;
++   default:
++      out->yuv_color_space = __DRI_YUV_COLOR_SPACE_ITU_REC601;
++      break;
++   }
++
++   /* default to __DRI_YUV_NARROW_RANGE */
++   switch (info.dataspace & DATASPACE_RANGE_MASK) {
++   case DATASPACE_RANGE_FULL:
++      out->sample_range = __DRI_YUV_FULL_RANGE;
++      break;
++   default:
++      out->sample_range = __DRI_YUV_NARROW_RANGE;
++      break;
++   }
++
++   /* default to __DRI_YUV_CHROMA_SITING_0_5 */
++   switch (info.chroma_siting) {
++   case GRALLOCINFO_CHROMA_COSITED_HORIZONTAL:
++      out->horizontal_siting = __DRI_YUV_CHROMA_SITING_0;
++      out->vertical_siting = __DRI_YUV_CHROMA_SITING_0_5;
++      break;
++   case GRALLOCINFO_CHROMA_COSITED_VERTICAL:
++      out->horizontal_siting = __DRI_YUV_CHROMA_SITING_0_5;
++      out->vertical_siting = __DRI_YUV_CHROMA_SITING_0;
++      break;
++   case GRALLOCINFO_CHROMA_COSITED_BOTH:
++      out->horizontal_siting = __DRI_YUV_CHROMA_SITING_0;
++      out->vertical_siting = __DRI_YUV_CHROMA_SITING_0;
++      break;
++   default:
++      out->horizontal_siting = __DRI_YUV_CHROMA_SITING_0_5;
++      out->vertical_siting = __DRI_YUV_CHROMA_SITING_0_5;
++      break;
++   }
++
++   return 0;
++}
++
++static int
++rockchip_get_buffer_basic_info(struct u_gralloc *gralloc,
++                               struct u_gralloc_buffer_handle *hnd,
++                               struct u_gralloc_buffer_basic_info *out)
++{
++   struct rockchip_gralloc *gr = (struct rockchip_gralloc *)gralloc;
++   struct grallocinfo_buffer info;
++
++   if (!hnd->handle)
++      return -EINVAL;
++
++   if (gr->get_info(hnd->handle, &info))
++      return -EINVAL;
++
++   if (info.num_planes < 1 || info.num_planes > ARRAY_SIZE(info.offsets))
++      return -EINVAL;
++
++   out->drm_fourcc = info.fourcc;
++   out->modifier = info.modifier;
++   out->num_planes = info.num_planes;
++
++   int fd_index = 0;
++
++   for (uint32_t i = 0; i < info.num_planes; i++) {
++      out->strides[i] = info.strides[i];
++      out->offsets[i] = info.offsets[i];
++
++      /* offset == 0 means layer is located in different dma-buf */
++      if (out->offsets[i] == 0 && i > 0)
++         fd_index++;
++
++      if (fd_index >= hnd->handle->numFds)
++         return -EINVAL;
++
++      out->fds[i] = hnd->handle->data[fd_index];
++   }
++
++   return 0;
++}
++
++static int
++destroy(struct u_gralloc *gralloc)
++{
++   struct rockchip_gralloc *gr = (struct rockchip_gralloc *)gralloc;
++
++   dlclose(gr->lib);
++   FREE(gr);
++
++   return 0;
++}
++
++struct u_gralloc *
++u_gralloc_rockchip_create(void)
++{
++   struct rockchip_gralloc *gr = CALLOC_STRUCT(rockchip_gralloc);
++   if (!gr)
++      return NULL;
++
++   gr->lib = dlopen("librockchip_grallocinfo.so", RTLD_LAZY | RTLD_LOCAL);
++   if (!gr->lib) {
++      mesa_logw("No librockchip_grallocinfo: %s", dlerror());
++      goto fail;
++   }
++
++   gr->get_info = (int (*)(const native_handle_t *,
++                           struct grallocinfo_buffer *))dlsym(gr->lib, "grallocinfo_get");
++   if (!gr->get_info) {
++      mesa_logw("librockchip_grallocinfo has no grallocinfo_get: %s", dlerror());
++      goto fail;
++   }
++
++   gr->base.ops.get_buffer_basic_info = rockchip_get_buffer_basic_info;
++   gr->base.ops.get_buffer_color_info = rockchip_get_buffer_color_info;
++   gr->base.ops.destroy = destroy;
++
++   mesa_logi("Using librockchip_grallocinfo");
++
++   return &gr->base;
++
++fail:
++   destroy(&gr->base);
++
++   return NULL;
++}

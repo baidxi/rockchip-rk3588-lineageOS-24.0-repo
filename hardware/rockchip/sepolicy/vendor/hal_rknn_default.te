@@ -1,0 +1,38 @@
+# The Rockchip RKNN HAL (hardware/rockchip/rknn) exposes the independent
+# runtime (vendor/rockchip/rknnrt) as the AIDL service
+# rockchip.rknn.IRknn/default.  It opens the rknpu DRM render node
+# (/dev/dri/renderD129, labeled gpu_device) and serves model contexts to
+# applications through the system-side rknn_api shim.
+type hal_rknn_default, domain;
+type hal_rknn_default_exec, exec_type, file_type, vendor_file_type;
+
+# The service needs hal_service_type: the full_treble neverallow in
+# system/sepolicy/private/domain.te:941 lets vendor apps (appdomain -
+# coredomain) only find public services, and exempts hal_service_type.
+# It must not be protected_service: untrusted apps are clients.
+type hal_rknn_service, service_manager_type, hal_service_type;
+
+init_daemon_domain(hal_rknn_default)
+
+# Register rockchip.rknn.IRknn/default with servicemanager.
+binder_use(hal_rknn_default)
+allow hal_rknn_default hal_rknn_service:service_manager add;
+
+# Applications (and their system-side shim) look the service up and call it.
+# The clients are listed individually instead of using appdomain: isolated
+# apps may only find the four framework services allowlisted in
+# system/sepolicy/private/isolated_app_all.te:81, so a blanket "allow
+# appdomain ... find" is a neverallow violation (and would hand the NPU to
+# isolated apps).  system_app and shell already find every service_manager_type
+# (system/sepolicy/private/system_app.te, shell.te); listing them here keeps the
+# binder and fd grants complete.
+allow { untrusted_app_all priv_app_all platform_app_all system_app shell su } hal_rknn_service:service_manager find;
+allow { untrusted_app_all priv_app_all platform_app_all system_app shell su } hal_rknn_default:binder { call transfer };
+allow hal_rknn_default { untrusted_app_all priv_app_all platform_app_all system_app shell su }:binder transfer;
+allow { untrusted_app_all priv_app_all platform_app_all system_app shell su } hal_rknn_default:fd use;
+allow hal_rknn_default { untrusted_app_all priv_app_all platform_app_all system_app shell su }:fd use;
+allow { untrusted_app_all priv_app_all platform_app_all system_app shell su } hal_rknn_default:memfd_file { read write getattr map };
+allow hal_rknn_default { untrusted_app_all priv_app_all platform_app_all system_app shell su }:memfd_file { read write getattr map };
+
+# The NPU render node.
+allow hal_rknn_default gpu_device:chr_file rw_file_perms;
